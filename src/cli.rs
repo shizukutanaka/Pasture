@@ -2151,6 +2151,9 @@ fn run_config(config: &Config) -> i32 {
         );
     }
     println!("  max_body_bytes:    {}", config.max_body_bytes);
+    if !config.allowed_hosts.is_empty() {
+        println!("  allowed_hosts:     {}", config.allowed_hosts);
+    }
     println!("  cache_control:     {}", config.cache_control);
     println!("  pseudonymize:      {}", config.pseudonymize);
     if !config.otel_log.is_empty() {
@@ -2259,21 +2262,7 @@ fn chat_request(model: &str, text: &str) -> CompletionRequest {
 /// that is not a numeric IP is treated as local only when it is literally
 /// `localhost`; any other name is assumed exposed (the safe default).
 fn listen_addr_is_loopback(addr: &str) -> bool {
-    use std::net::{IpAddr, SocketAddr};
-    if let Ok(sa) = addr.parse::<SocketAddr>() {
-        return sa.ip().is_loopback();
-    }
-    if let Ok(ip) = addr.parse::<IpAddr>() {
-        return ip.is_loopback();
-    }
-    // Hostname form (`host` or `host:port`). Only a bare-IPv6 string contains a
-    // ':' in the host part, and those parse above, so a single trailing ':' here
-    // separates a hostname from its port.
-    let host = match addr.rfind(':') {
-        Some(i) if !addr[..i].contains(':') => &addr[..i],
-        _ => addr,
-    };
-    host.eq_ignore_ascii_case("localhost")
+    crate::http::listen_addr_is_loopback(addr)
 }
 
 fn run_serve(config: &Config, addr: &str) -> i32 {
@@ -2384,6 +2373,7 @@ fn run_serve(config: &Config, addr: &str) -> i32 {
         .with_auth_token(config.auth_token.clone())
         .with_rate_limit(config.rate_limit)
         .with_cors(cors)
+        .with_allowed_hosts(&config.allowed_hosts)
         .with_request_timeout(if config.request_timeout_secs > 0 {
             Some(std::time::Duration::from_secs(config.request_timeout_secs))
         } else {

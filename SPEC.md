@@ -1,6 +1,6 @@
 # Pasture — Specification (SPEC.md)
 
-Version: tracks `Cargo.toml` (**0.28.0**, current through ADR-259). Status:
+Version: tracks `Cargo.toml` (**0.28.0**, current through ADR-288). Status:
 normative for the HTTP API and routing engine; descriptive for the CLI. Keywords
 **MUST**, **SHOULD**, **MAY** per RFC 2119.
 
@@ -313,6 +313,7 @@ All error responses MUST use the OpenAI envelope:
 |-----------|-------:|--------|
 | malformed request / bad JSON / missing messages | `400` | `invalid_request_error` |
 | missing/invalid bearer token when auth is enabled (§7) | `401` | `invalid_request_error` |
+| unexpected, missing, or malformed Host when Host validation applies (§7) | `403` | `invalid_request_error` |
 | a socket read times out before the request completes (§7) | `408` | `invalid_request_error` |
 | request body exceeds the size cap (§7) | `413` | `invalid_request_error` |
 | request header block exceeds 1 MiB or 1000 fields (§7) | `431` | `invalid_request_error` |
@@ -475,6 +476,17 @@ false negative = data leak (unacceptable).
   and answer with GET's status and header fields — `Content-Length` being the length of
   the body GET would send — and **no content** (§9.3.2), including on error responses.
   An `Allow` header lists `HEAD` wherever it lists `GET`. The access log records `HEAD`.
+- **Host validation (DNS-rebinding guard, IMP-79).** When the proxy binds loopback —
+  or whenever `PASTURE_ALLOWED_HOSTS` is configured — every request's `Host` header
+  MUST name `localhost`, an IPv4 loopback address (`127.0.0.0/8`), or IPv6 `::1`
+  (any port), or one of the configured additional hosts. Anything else, including a
+  missing/empty/malformed HTTP/1.1 `Host`, yields `403` before dispatch; this applies
+  to reads, writes, `OPTIONS`, and `/health` alike. HTTP/1.0 requests without `Host`
+  remain accepted for compatibility with old minimal local clients (HTTP/1.0 predates
+  the header); browsers always send `Host`, so this exception does not reopen the
+  DNS-rebinding path. `PASTURE_ALLOWED_HOSTS` is a comma-separated list of exact
+  hostnames or IP literals; ports may be written but are not significant, and no
+  wildcard is supported.
 - **Auth (opt-in, IMP-15).** When `PASTURE_AUTH_TOKEN` is set, every `/v1/*` request
   MUST carry `Authorization: Bearer <token>` (compared in constant time); a missing or
   wrong token yields `401`. `/health` is exempt. Default (unset) = no auth, matching the
@@ -557,6 +569,7 @@ wins). Variables:
 | `PASTURE_AUTH_TOKEN` | _(off)_ | require `Authorization: Bearer <token>` on `/v1/*` (ADR-040) |
 | `PASTURE_RATE_LIMIT` | `0` | global requests/min cap on `/v1/*` (0 = unlimited) |
 | `PASTURE_CORS_ORIGINS` | _(off)_ | CORS allow-list (comma-separated, or `*`) for browser clients (§3.6) |
+| `PASTURE_ALLOWED_HOSTS` | _(off)_ | additional exact hostnames/IPs accepted in `Host` by the DNS-rebinding guard (§7); ports not significant |
 | `PASTURE_REQUEST_TIMEOUT` | `30` | per-connection read/write timeout in seconds (0 = none, §7) |
 | `PASTURE_AUTH_TOKEN` | _(off)_ | require `Authorization: Bearer <token>` on `/v1/*` (§7) |
 | `PASTURE_RATE_LIMIT` | `0` | global requests/min cap on `/v1/*` (0 = unlimited, §7) |

@@ -33,6 +33,12 @@ pub(crate) enum ReadOutcome {
         auth: Option<String>,
         /// The `Origin` header value, if present (used for CORS, IMP-cors).
         origin: Option<String>,
+        /// The `Host` header value, if present. The proxy's DNS-rebinding guard
+        /// checks it before dispatch when the server is loopback-bound.
+        host: Option<String>,
+        /// True when the request line declares HTTP/1.1. Needed because HTTP/1.0
+        /// predates the mandatory Host header and gets a compatibility exception.
+        http11: bool,
         /// True when the client explicitly requested `Connection: close`, or when
         /// the request is HTTP/1.0 without an explicit `Connection: keep-alive`
         /// (HTTP/1.1 defaults to keep-alive; HTTP/1.0 defaults to close).
@@ -78,6 +84,109 @@ pub(crate) fn is_timeout(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     )
+}
+
+/// Split an HTTP authority (`example.com`, `example.com:8080`, `[::1]:8080`,
+/// or a bare IP) into its lowercase host part and optional port. Returns `None`
+/// for malformed input instead of guessing: this parser feeds a security guard.
+/// Bare IPv6 has no port syntax (RFC 9110 requires brackets for that), so a
+/// multi-colon value is accepted only when the whole value is an IPv6 literal.
+fn split_authority(authority: &str) -> Option<(String, Option<u16>)> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        let ip = host.parse::<std::net::Ipv6Addr>().ok()?;
+        let tail = &rest[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let digits = tail.strip_prefix(':')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.parse::<u16>().ok()?)
+        };
+        return Some((ip.to_string(), port));
+    }
+    if let Ok(ip) = authority.parse::<std::net::IpAddr>() {
+        return Some((ip.to_string(), None));
+    }
+    if authority.matches(':').count() > 1 {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, digits)) => {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (host, Some(digits.parse::<u16>().ok()?))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// The lowercase host part of a syntactically valid HTTP authority.
+pub(crate) fn authority_host(authority: &str) -> Option<String> {
+    split_authority(authority).map(|(host, _)| host)
+}
+
+/// True when a Host header authority names loopback. All of IPv4 127/8 and
+/// IPv6 ::1 count, with or without a port; anything malformed does not.
+pub(crate) fn authority_host_is_loopback(authority: &str) -> bool {
+    let Some(host) = authority_host(authority) else {
+        return false;
+    };
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Compare a request Host authority with one configured allow-list entry.
+/// Entries are hostnames or IP literals; a port may be written for readability
+/// but is not significant (matching Shoin's local-UI guard). IP literals compare
+/// by parsed address so compressed and expanded IPv6 forms agree.
+pub(crate) fn authority_host_matches(authority: &str, allowed: &str) -> bool {
+    let (Some(host), Some(allowed)) = (authority_host(authority), authority_host(allowed)) else {
+        return false;
+    };
+    match (
+        host.parse::<std::net::IpAddr>(),
+        allowed.parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => host == allowed,
+    }
+}
+
+/// True when a listen address binds only the loopback interface. Shared by the
+/// CLI's exposure warning and the proxy's Host-validation activation so the two
+/// cannot drift into different definitions of "local".
+pub(crate) fn listen_addr_is_loopback(addr: &str) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    if let Ok(ip) = addr.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    // Hostname form (`host` or `host:port`). Only a bare-IPv6 string contains a
+    // ':' in the host part, and those parse above, so a single trailing ':' here
+    // separates a hostname from its port.
+    let host = match addr.rfind(':') {
+        Some(i) if !addr[..i].contains(':') => &addr[..i],
+        _ => addr,
+    };
+    host.eq_ignore_ascii_case("localhost")
 }
 
 /// Read one HTTP/1.x request from `stream`, using `conn_buf` as a persistent
@@ -130,6 +239,7 @@ pub(crate) fn read_request(
     let mut content_length = 0usize;
     let mut auth: Option<String> = None;
     let mut origin: Option<String> = None;
+    let mut host: Option<String> = None;
     let mut connection_close = !http11; // HTTP/1.0 default = close
     let mut request_id: Option<String> = None;
     let mut content_type: Option<String> = None;
@@ -159,6 +269,10 @@ pub(crate) fn read_request(
         } else if lower.starts_with("origin:") {
             if let Some((_, v)) = line.split_once(':') {
                 origin = Some(v.trim().to_string());
+            }
+        } else if lower.starts_with("host:") {
+            if let Some((_, v)) = line.split_once(':') {
+                host = Some(v.trim().to_string());
             }
         } else if let Some(v) = lower.strip_prefix("connection:") {
             let val = v.trim();
@@ -240,6 +354,8 @@ pub(crate) fn read_request(
         body: String::from_utf8_lossy(&body_bytes).into_owned(),
         auth,
         origin,
+        host,
+        http11,
         connection_close,
         request_id,
         content_type,
@@ -281,6 +397,7 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
