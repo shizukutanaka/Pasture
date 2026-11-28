@@ -2032,6 +2032,155 @@ fn test_roundtrip_stream_omits_usage_by_default() {
 }
 
 #[test]
+fn test_host_authority_loopback_forms() {
+    for host in [
+        "localhost",
+        "LOCALHOST:8645",
+        "127.0.0.1",
+        "127.0.0.1:8645",
+        "127.5.6.7:80", // all of 127/8 is loopback
+        "::1",
+        "[::1]",
+        "[::1]:8645",
+        "[0:0:0:0:0:0:0:1]:8645",
+    ] {
+        assert!(
+            authority_host_is_loopback(host),
+            "loopback Host authority must pass: {host}"
+        );
+    }
+    for host in [
+        "",
+        "evil.example",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "192.168.1.5",
+        "0.0.0.0:8645",
+        "[::]:8645",
+        "localhost:abc",
+        "localhost:",
+        "[::1]junk",
+        "[::1]:65536",
+    ] {
+        assert!(
+            !authority_host_is_loopback(host),
+            "foreign or malformed Host authority must not pass: {host}"
+        );
+    }
+}
+
+#[test]
+fn test_host_authority_custom_entry_matching() {
+    // Ports may be written in an entry for readability but are not significant:
+    // the deployment's bind address already controls the port.
+    assert!(authority_host_matches("host.lan:8645", "host.lan"));
+    assert!(authority_host_matches("host.lan", "host.lan:8645"));
+    assert!(authority_host_matches("HOST.lan:8645", "host.lan"));
+    assert!(authority_host_matches(
+        "[2001:db8::1]:8645",
+        "2001:0db8:0:0:0:0:0:1"
+    ));
+    assert!(!authority_host_matches("sub.host.lan", "host.lan"));
+    assert!(!authority_host_matches("evil.example", "*"));
+}
+
+#[test]
+fn test_host_validation_activation_matrix() {
+    let none: Vec<String> = Vec::new();
+    let configured = vec!["host.lan".to_string()];
+    assert!(host_validation_required("127.0.0.1:8645", &none));
+    assert!(host_validation_required("localhost:8645", &none));
+    assert!(host_validation_required("[::1]:8645", &none));
+    assert!(!host_validation_required("192.168.1.5:8645", &none));
+    assert!(!host_validation_required("0.0.0.0:8645", &none));
+    assert!(host_validation_required("192.168.1.5:8645", &configured));
+}
+
+fn guarded_proxy() -> Proxy {
+    proxy_with(true, true, 100, "unused").with_host_header_validation(true)
+}
+
+fn http_get_with_host(path: &str, host: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n")
+}
+
+#[test]
+fn test_host_guard_allows_loopback_hosts_and_normal_post() {
+    let p = guarded_proxy();
+    for host in ["localhost:8645", "127.0.0.1:8645", "[::1]:8645"] {
+        let (status, body) = roundtrip_ref(&p, http_get_with_host("/health", host));
+        assert_eq!(status, 200, "loopback Host {host} must pass: {body}");
+        assert!(body.contains("\"status\":\"ok\""), "{body}");
+    }
+
+    // The normal local OpenAI-client shape: HTTP/1.1, Host 127.0.0.1 with the
+    // listener port, ordinary JSON POST. This is the curl/SDK path the guard
+    // must not disturb.
+    let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+    let req =
+        http_post("/v1/chat/completions", body).replace("Host: x\r\n", "Host: 127.0.0.1:8645\r\n");
+    let (status, resp) = roundtrip_ref(&p, req);
+    assert_eq!(status, 200, "{resp}");
+    assert!(resp.contains("\"x_pasture_route\":\"local\""), "{resp}");
+    assert!(resp.contains("local-reply"), "{resp}");
+}
+
+#[test]
+fn test_host_guard_rejects_foreign_host_before_dispatch() {
+    let p = guarded_proxy();
+
+    // A read endpoint, including auth-exempt /health.
+    let (status, body) = roundtrip_ref(&p, http_get_with_host("/health", "evil.example"));
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("host header is not allowed"), "{body}");
+
+    // A state-changing endpoint never reaches the completion pipeline.
+    let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+    let req =
+        http_post("/v1/chat/completions", body).replace("Host: x\r\n", "Host: evil.example\r\n");
+    let (status, resp) = roundtrip_ref(&p, req);
+    assert_eq!(status, 403, "{resp}");
+    assert!(!resp.contains("local-reply"), "{resp}");
+
+    // Even CORS preflight is behind the same gate: the guard must not depend on
+    // the optional CORS layer it is compensating for.
+    let preflight = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://evil.example\r\n\r\n";
+    let (status, _) = roundtrip_ref(&p, preflight.to_string());
+    assert_eq!(status, 403);
+}
+
+#[test]
+fn test_host_guard_configured_additional_host_is_allowed() {
+    let p = proxy_with(true, false, 100, "unused")
+        .with_host_header_validation(true)
+        .with_allowed_hosts("host.lan, 192.0.2.10");
+    for host in ["host.lan:8645", "192.0.2.10:8645"] {
+        let (status, body) = roundtrip_ref(&p, http_get_with_host("/health", host));
+        assert_eq!(status, 200, "configured Host {host} must pass: {body}");
+    }
+    let (status, _) = roundtrip_ref(&p, http_get_with_host("/health", "other.lan"));
+    assert_eq!(status, 403);
+}
+
+#[test]
+fn test_host_guard_http10_missing_host_compatibility_exception() {
+    let p = guarded_proxy();
+
+    // HTTP/1.0 predates the Host header. Accepting its absence keeps old minimal
+    // local clients working; the browser DNS-rebinding path is unaffected because
+    // browsers always send Host. The exception is deliberately version-scoped.
+    let (status, body) = roundtrip_ref(&p, "GET /health HTTP/1.0\r\n\r\n".to_string());
+    assert_eq!(status, 200, "{body}");
+
+    // HTTP/1.1 requires Host, so an absent or empty one is not loopback-shaped
+    // and is rejected rather than silently trusted.
+    let (status, _) = roundtrip_ref(&p, "GET /health HTTP/1.1\r\n\r\n".to_string());
+    assert_eq!(status, 403);
+    let (status, _) = roundtrip_ref(&p, "GET /health HTTP/1.1\r\nHost:\r\n\r\n".to_string());
+    assert_eq!(status, 403);
+}
+
+#[test]
 fn test_cors_policy_parse() {
     assert_eq!(CorsPolicy::parse(""), None);
     assert_eq!(CorsPolicy::parse("   "), None);

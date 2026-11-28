@@ -35,6 +35,9 @@ pub struct Config {
     pub rate_limit: u32,
     /// CORS allowed origins (comma-separated, or `*`). Empty = CORS disabled.
     pub cors_origins: String,
+    /// Additional Host header names accepted by the loopback DNS-rebinding guard
+    /// (comma-separated hostnames/IP literals). Empty = loopback names only.
+    pub allowed_hosts: String,
     /// Per-connection socket read/write timeout in seconds (0 = no timeout).
     pub request_timeout_secs: u64,
     /// Optional user-defined system prompt prepended to every request.
@@ -182,6 +185,7 @@ impl Default for Config {
             auth_token: None,
             rate_limit: 0,
             cors_origins: String::new(),
+            allowed_hosts: String::new(),
             request_timeout_secs: 30,
             system_prompt: String::new(),
             access_log: String::new(),
@@ -220,6 +224,7 @@ impl Default for Config {
 /// this list covers everything the source actually reads, so it cannot drift.
 pub const KNOWN_ENV: &[&str] = &[
     "PASTURE_ACCESS_LOG",
+    "PASTURE_ALLOWED_HOSTS",
     "PASTURE_ALLOW_SENSITIVE_CLOUD",
     "PASTURE_ANTHROPIC_API_KEY",
     "PASTURE_AUTH_TOKEN",
@@ -504,6 +509,9 @@ impl Config {
         if let Ok(v) = std::env::var("PASTURE_CORS_ORIGINS") {
             self.cors_origins = v;
         }
+        if let Ok(v) = std::env::var("PASTURE_ALLOWED_HOSTS") {
+            self.allowed_hosts = v;
+        }
         if let Ok(v) = std::env::var("PASTURE_REQUEST_TIMEOUT") {
             if let Ok(n) = v.parse::<u64>() {
                 self.request_timeout_secs = n;
@@ -688,6 +696,7 @@ impl Config {
                 }
             }
             "cors_origins" => self.cors_origins = val.to_string(),
+            "allowed_hosts" => self.allowed_hosts = val.to_string(),
             "request_timeout" => {
                 if let Ok(n) = val.parse::<u64>() {
                     self.request_timeout_secs = n;
@@ -1076,6 +1085,12 @@ update the `Version:` line. Header was:\n{header}"
             phantom.is_empty(),
             "SPEC.md documents PASTURE_* vars that nothing honours (drift or typo): {phantom:?}"
         );
+    }
+
+    #[test]
+    fn test_allowed_hosts_config_file() {
+        let cfg = Config::from_str_with_defaults("allowed_hosts = host.lan, 192.0.2.10\n");
+        assert_eq!(cfg.allowed_hosts, "host.lan, 192.0.2.10");
     }
 
     #[test]

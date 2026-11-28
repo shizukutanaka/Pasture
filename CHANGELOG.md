@@ -7,6 +7,14 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ### Added
 
+- **Host-header validation** (IMP-79, ADR-288): a loopback-bound proxy now
+  rejects DNS-rebinding-shaped requests whose `Host` is not `localhost`,
+  an IPv4 loopback address, or `::1` — before any endpoint, including reads,
+  writes, `OPTIONS`, and `/health`. `PASTURE_ALLOWED_HOSTS` (or the
+  `allowed_hosts` config-file key) adds exact hostnames/IP literals for a
+  reverse proxy, custom loopback alias, or intentional LAN deployment.
+  HTTP/1.0 requests without `Host` remain accepted for compatibility;
+  HTTP/1.1 requests with no usable `Host` are rejected.
 - **`pasture engine`** (IMP-78, ADR-287): first-run bootstrap for the
   inference engine itself. When no local runtime is running, it
   downloads the official Ollama build for this OS/architecture from

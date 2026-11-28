@@ -267,6 +267,7 @@ config file as `key = value`, using the lower-case name with the prefix dropped
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `PASTURE_AUTH_TOKEN` | _(off)_ | require `Authorization: Bearer <token>` on `/v1/*` (for exposed, non-localhost deployments); `/health` stays open |
+| `PASTURE_ALLOWED_HOSTS` | _(off)_ | extra Host header names accepted by the DNS-rebinding guard: comma-separated exact hostnames or IP literals (ports are ignored); loopback binds always accept `localhost`, `127.0.0.0/8` and `::1` |
 | `PASTURE_RATE_LIMIT` | `0` | cap `/v1/*` to this many requests per minute (global; 0 = unlimited) |
 | `PASTURE_REQUEST_TIMEOUT` | `30` | per-connection read/write timeout in seconds (slow-loris guard; 0 = none) |
 | `PASTURE_MAX_BODY_BYTES` | `16777216` | maximum request body size; larger bodies are rejected with 413 |

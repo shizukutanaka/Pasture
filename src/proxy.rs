@@ -156,6 +156,14 @@ pub struct Proxy {
     rate_limiter: Option<std::sync::Mutex<crate::ratelimit::RateLimiter>>,
     /// Optional CORS policy for browser clients (IMP-cors). None = no CORS headers.
     cors: Option<CorsPolicy>,
+    /// Extra Host names accepted by the loopback DNS-rebinding guard
+    /// (`PASTURE_ALLOWED_HOSTS`). Entries are compared by hostname/IP; ports are
+    /// not significant. Empty = loopback names only.
+    allowed_hosts: Vec<String>,
+    /// When true, every request's Host header is validated before dispatch.
+    /// `serve` turns this on automatically for a loopback bind; configuring
+    /// `allowed_hosts` turns it on for an exposed bind as well.
+    host_header_validation: bool,
     /// Per-connection socket read/write timeout (IMP-timeout). None = no timeout.
     /// Guards against slow/dead clients pinning a bounded worker thread.
     io_timeout: Option<Duration>,
@@ -332,6 +340,14 @@ enum EmbeddingStep {
     },
 }
 
+/// Whether `serve` must validate Host headers for this bind and allow-list.
+/// Loopback binds are always guarded (the DNS-rebinding case). An exposed bind
+/// keeps existing behaviour unless the operator configures additional hosts, in
+/// which case the same allow-list guard is clearly wanted there too.
+fn host_validation_required(addr: &str, allowed_hosts: &[String]) -> bool {
+    listen_addr_is_loopback(addr) || !allowed_hosts.is_empty()
+}
+
 impl Proxy {
     pub fn new(
         engine: RoutingEngine,
@@ -356,6 +372,8 @@ impl Proxy {
             auth_token: None,
             rate_limiter: None,
             cors: None,
+            allowed_hosts: Vec::new(),
+            host_header_validation: false,
             io_timeout: None,
             system_prompt: None,
             local_model_name: String::new(),
@@ -592,6 +610,50 @@ impl Proxy {
     pub fn with_cors(mut self, policy: Option<CorsPolicy>) -> Self {
         self.cors = policy;
         self
+    }
+
+    /// Add hostnames/IP literals accepted in the request Host header
+    /// (`PASTURE_ALLOWED_HOSTS`, comma-separated). Loopback names are always
+    /// accepted when validation is active; these entries are the explicit escape
+    /// hatch for a reverse proxy, a custom loopback alias, or an intentional LAN
+    /// deployment. Ports in entries are accepted but not significant.
+    pub fn with_allowed_hosts(mut self, hosts: &str) -> Self {
+        self.allowed_hosts = hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect();
+        self
+    }
+
+    /// Enable Host-header validation explicitly. `serve` also enables it for a
+    /// loopback bind (or when an allow-list is configured); this builder exists
+    /// so an exposed embedded deployment can opt into the same guard.
+    pub fn with_host_header_validation(mut self, enabled: bool) -> Self {
+        self.host_header_validation = enabled;
+        self
+    }
+
+    /// True when this request's Host header may reach dispatch. HTTP/1.0
+    /// predates Host, so a missing header is accepted there rather than breaking
+    /// old minimal local clients; that exception does not reopen the browser
+    /// DNS-rebinding path this guard exists for, because browsers always send a
+    /// Host header. HTTP/1.1 requires Host, so a missing, empty or malformed one
+    /// is rejected. Loopback names pass; anything else must be explicitly
+    /// configured through `PASTURE_ALLOWED_HOSTS`.
+    fn host_allowed(&self, host: Option<&str>, http11: bool) -> bool {
+        if !self.host_header_validation {
+            return true;
+        }
+        let Some(host) = host else {
+            return !http11;
+        };
+        authority_host_is_loopback(host)
+            || self
+                .allowed_hosts
+                .iter()
+                .any(|allowed| authority_host_matches(host, allowed))
     }
 
     /// Build CORS response header lines for a request's Origin (empty when CORS
@@ -3152,7 +3214,15 @@ impl Proxy {
     /// is handled on a worker thread; the accept loop feeds a bounded queue so a
     /// connection flood applies backpressure instead of spawning unbounded
     /// threads. Shared state (the cache) is already behind a mutex.
-    pub fn serve(self, addr: &str) -> std::io::Result<()> {
+    pub fn serve(mut self, addr: &str) -> std::io::Result<()> {
+        // DNS-rebinding guard: a loopback-bound server is still reachable from a
+        // victim's browser when an attacker-controlled name rebinds to 127.0.0.1.
+        // The browser cannot lie about Host, so requiring a loopback (or explicitly
+        // configured) Host closes that path. An exposed deployment keeps its prior
+        // behaviour unless it configures an allow-list; then the same guard applies.
+        if host_validation_required(addr, &self.allowed_hosts) {
+            self = self.with_host_header_validation(true);
+        }
         let listener = TcpListener::bind(addr)?;
         let workers = thread::available_parallelism()
             .map(|n| n.get())
@@ -3296,6 +3366,8 @@ impl Proxy {
                 body,
                 auth,
                 origin,
+                host,
+                http11,
                 keep_alive,
                 request_id,
                 content_type,
@@ -3307,6 +3379,8 @@ impl Proxy {
                     body,
                     auth,
                     origin,
+                    host,
+                    http11,
                     connection_close,
                     request_id,
                     content_type,
@@ -3317,6 +3391,8 @@ impl Proxy {
                     body,
                     auth,
                     origin,
+                    host,
+                    http11,
                     !connection_close,
                     request_id,
                     content_type,
@@ -3425,6 +3501,20 @@ impl Proxy {
                         Err(e) => wr_err!(e),
                     }
                 };
+            }
+            // DNS-rebinding guard before every endpoint, including reads, preflight,
+            // auth-exempt /health, and all state-changing POSTs. A rebound browser
+            // request arrives with the attacker's hostname in Host even though the
+            // connection itself targets loopback, so this one shared gate covers the
+            // whole API surface without depending on CORS, cookies, or login state.
+            if !self.host_allowed(host.as_deref(), http11) {
+                wr!(
+                    403,
+                    &build_error_response("host header is not allowed", "invalid_request_error"),
+                    &te(),
+                    false
+                );
+                return Ok(());
             }
             // CORS preflight: answer OPTIONS before the gate (preflight is credential-free).
             if method == "OPTIONS" {
