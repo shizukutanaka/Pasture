@@ -330,7 +330,10 @@ pub fn env_warnings() -> Vec<String> {
         }
         if NUMERIC_ENV.contains(&k.as_str())
             && !v.trim().is_empty()
-            && v.trim().parse::<f64>().is_err()
+            && v.trim()
+                .parse::<f64>()
+                .map(|f| !f.is_finite())
+                .unwrap_or(true)
         {
             out.push(format!(
                 "{k}={v:?} is not a number - ignoring it and using the default"
@@ -466,7 +469,7 @@ impl Config {
             }
         }
         if let Ok(v) = std::env::var("PASTURE_CASCADE_LOGPROB") {
-            if let Ok(n) = v.parse::<f64>() {
+            if let Some(n) = parse_finite_f64(&v) {
                 self.cascade_logprob_threshold = n;
             }
         }
@@ -539,12 +542,12 @@ impl Config {
             }
         }
         if let Ok(v) = std::env::var("PASTURE_SEMANTIC_THRESHOLD") {
-            if let Ok(f) = v.parse::<f64>() {
+            if let Some(f) = parse_unit_interval_f64(&v) {
                 self.semantic_cache_threshold = f;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_SEMANTIC_MIN_LEXICAL") {
-            if let Ok(f) = v.parse::<f64>() {
+            if let Some(f) = parse_unit_interval_f64(&v) {
                 self.semantic_cache_min_lexical = f;
             }
         }
@@ -552,7 +555,7 @@ impl Config {
             self.hard_prompts = v;
         }
         if let Ok(v) = std::env::var("PASTURE_HARD_THRESHOLD") {
-            if let Ok(f) = v.parse::<f64>() {
+            if let Some(f) = parse_unit_interval_f64(&v) {
                 self.hard_threshold = f;
             }
         }
@@ -668,7 +671,7 @@ impl Config {
                 }
             }
             "cascade_logprob_threshold" => {
-                if let Ok(n) = val.parse::<f64>() {
+                if let Some(n) = parse_finite_f64(val) {
                     self.cascade_logprob_threshold = n;
                 }
             }
@@ -723,18 +726,18 @@ impl Config {
                 }
             }
             "semantic_cache_threshold" => {
-                if let Ok(f) = val.parse::<f64>() {
+                if let Some(f) = parse_unit_interval_f64(val) {
                     self.semantic_cache_threshold = f;
                 }
             }
             "semantic_cache_min_lexical" => {
-                if let Ok(f) = val.parse::<f64>() {
+                if let Some(f) = parse_unit_interval_f64(val) {
                     self.semantic_cache_min_lexical = f;
                 }
             }
             "hard_prompts" => self.hard_prompts = val.to_string(),
             "hard_threshold" => {
-                if let Ok(f) = val.parse::<f64>() {
+                if let Some(f) = parse_unit_interval_f64(val) {
                     self.hard_threshold = f;
                 }
             }
@@ -783,6 +786,21 @@ impl Config {
             _ => {}
         }
     }
+}
+
+/// Parse a float setting that must be finite. `inf`/`NaN` parse successfully
+/// as `f64`, but a non-finite threshold compares false against everything and
+/// silently corrupts the routing or cache logic that consumes it — so the value
+/// is rejected here and the previous (default or already-valid) setting survives.
+fn parse_finite_f64(val: &str) -> Option<f64> {
+    val.parse::<f64>().ok().filter(|f| f.is_finite())
+}
+
+/// Parse a float setting documented as living in `[0, 1]` (cosine-similarity
+/// and token-overlap thresholds). Out-of-range values are rejected like
+/// non-numeric ones: the field keeps whatever value it already had.
+fn parse_unit_interval_f64(val: &str) -> Option<f64> {
+    parse_finite_f64(val).filter(|f| (0.0..=1.0).contains(f))
 }
 
 /// Parse a `"<input>,<output>"` cloud price (USD per 1M tokens) into `(input,
@@ -1205,5 +1223,129 @@ update the `Version:` line. Header was:\n{header}"
         assert!(lo.local_only);
         let lo_off = Config::from_str_with_defaults("local_only = 0");
         assert!(!lo_off.local_only);
+    }
+
+    #[test]
+    fn test_semantic_cache_threshold_rejects_out_of_range_and_non_finite() {
+        // The threshold is documented as a cosine similarity in [0, 1]. Values
+        // outside that range — or non-finite values that parse as f64 — must
+        // leave the default 0.92 in place rather than corrupting cache hits.
+        for bad in ["-1", "2", "NaN", "inf", "-inf"] {
+            let cfg = Config::from_str_with_defaults(&format!("semantic_cache_threshold = {bad}"));
+            assert_eq!(
+                cfg.semantic_cache_threshold, 0.92,
+                "semantic_cache_threshold = {bad} must keep the default"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hard_threshold_rejects_out_of_range_and_non_finite() {
+        for bad in ["NaN", "-0.5", "inf", "1.5"] {
+            let cfg = Config::from_str_with_defaults(&format!("hard_threshold = {bad}"));
+            assert_eq!(
+                cfg.hard_threshold, 0.85,
+                "hard_threshold = {bad} must keep the default"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cascade_logprob_threshold_rejects_non_finite_accepts_negative() {
+        // Logprobs are legitimately negative, so only finiteness is required.
+        for bad in ["inf", "-inf", "NaN"] {
+            let cfg = Config::from_str_with_defaults(&format!("cascade_logprob_threshold = {bad}"));
+            assert_eq!(
+                cfg.cascade_logprob_threshold, -1.0,
+                "cascade_logprob_threshold = {bad} must keep the default"
+            );
+        }
+        let cfg = Config::from_str_with_defaults("cascade_logprob_threshold = -2.5");
+        assert_eq!(cfg.cascade_logprob_threshold, -2.5);
+    }
+
+    #[test]
+    fn test_semantic_cache_min_lexical_rejects_out_of_range_and_non_finite() {
+        for bad in ["5", "NaN", "inf", "-0.1"] {
+            let cfg =
+                Config::from_str_with_defaults(&format!("semantic_cache_min_lexical = {bad}"));
+            assert_eq!(
+                cfg.semantic_cache_min_lexical, 0.0,
+                "semantic_cache_min_lexical = {bad} must keep the default"
+            );
+        }
+        let cfg = Config::from_str_with_defaults("semantic_cache_min_lexical = 0.5");
+        assert_eq!(cfg.semantic_cache_min_lexical, 0.5);
+    }
+
+    #[test]
+    fn test_valid_float_thresholds_still_accepted() {
+        let cfg = Config::from_str_with_defaults(
+            "semantic_cache_threshold = 0.5\nhard_threshold = 0.7\ncascade_logprob_threshold = 0.0\nsemantic_cache_min_lexical = 1.0",
+        );
+        assert_eq!(cfg.semantic_cache_threshold, 0.5);
+        assert_eq!(cfg.hard_threshold, 0.7);
+        assert_eq!(cfg.cascade_logprob_threshold, 0.0);
+        assert_eq!(cfg.semantic_cache_min_lexical, 1.0);
+    }
+
+    #[test]
+    fn test_invalid_float_keeps_previously_set_valid_value() {
+        // "Field unchanged" means unchanged — including a valid value set by an
+        // earlier line, not just the factory default.
+        let cfg = Config::from_str_with_defaults(
+            "semantic_cache_threshold = 0.5\nsemantic_cache_threshold = NaN",
+        );
+        assert_eq!(cfg.semantic_cache_threshold, 0.5);
+    }
+
+    #[test]
+    fn test_env_float_thresholds_follow_same_rules() {
+        // The env path must apply the same acceptance rules as the file path.
+        std::env::set_var("PASTURE_SEMANTIC_THRESHOLD", "NaN");
+        std::env::set_var("PASTURE_HARD_THRESHOLD", "-0.5");
+        std::env::set_var("PASTURE_CASCADE_LOGPROB", "inf");
+        std::env::set_var("PASTURE_SEMANTIC_MIN_LEXICAL", "5");
+        let cfg = Config::default().with_env();
+        assert_eq!(cfg.semantic_cache_threshold, 0.92);
+        assert_eq!(cfg.hard_threshold, 0.85);
+        assert_eq!(cfg.cascade_logprob_threshold, -1.0);
+        assert_eq!(cfg.semantic_cache_min_lexical, 0.0);
+
+        std::env::set_var("PASTURE_SEMANTIC_THRESHOLD", "0.5");
+        std::env::set_var("PASTURE_HARD_THRESHOLD", "1.0");
+        std::env::set_var("PASTURE_CASCADE_LOGPROB", "-2.5");
+        std::env::set_var("PASTURE_SEMANTIC_MIN_LEXICAL", "0.5");
+        let cfg = Config::default().with_env();
+        assert_eq!(cfg.semantic_cache_threshold, 0.5);
+        assert_eq!(cfg.hard_threshold, 1.0);
+        assert_eq!(cfg.cascade_logprob_threshold, -2.5);
+        assert_eq!(cfg.semantic_cache_min_lexical, 0.5);
+
+        std::env::remove_var("PASTURE_SEMANTIC_THRESHOLD");
+        std::env::remove_var("PASTURE_HARD_THRESHOLD");
+        std::env::remove_var("PASTURE_CASCADE_LOGPROB");
+        std::env::remove_var("PASTURE_SEMANTIC_MIN_LEXICAL");
+    }
+
+    #[test]
+    fn test_env_warnings_flag_non_finite_numbers() {
+        // "inf"/"NaN" parse as f64, so the old check (parse error only) let them
+        // through silently even though with_env discards them.
+        std::env::set_var("PASTURE_SEMANTIC_THRESHOLD", "NaN");
+        std::env::set_var("PASTURE_CASCADE_LOGPROB", "inf");
+        let w = env_warnings();
+        assert!(
+            w.iter()
+                .any(|m| m.contains("PASTURE_SEMANTIC_THRESHOLD") && m.contains("not a number")),
+            "non-finite semantic threshold must be reported: {w:?}"
+        );
+        assert!(
+            w.iter()
+                .any(|m| m.contains("PASTURE_CASCADE_LOGPROB") && m.contains("not a number")),
+            "non-finite cascade logprob must be reported: {w:?}"
+        );
+        std::env::remove_var("PASTURE_SEMANTIC_THRESHOLD");
+        std::env::remove_var("PASTURE_CASCADE_LOGPROB");
     }
 }
