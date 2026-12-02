@@ -199,6 +199,18 @@ pub fn cost_log_problem(path: &str) -> Option<String> {
     }
 }
 
+const MAX_DOCTOR_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_capped<R: Read>(reader: R, limit: usize) -> Option<Vec<u8>> {
+    let mut limited = reader.take((limit + 1) as u64);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out).ok()?;
+    if out.len() > limit {
+        return None;
+    }
+    Some(out)
+}
+
 /// Minimal plain-HTTP GET returning the response body on 200 OK, or None on
 /// any failure (connection error, non-200 status). A non-200 response means
 /// the server exists but is not a recognized Ollama/OpenAI-compat endpoint;
@@ -219,8 +231,7 @@ fn tcp_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<Strin
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
+    let raw = read_capped(stream, MAX_DOCTOR_RESPONSE_BYTES)?;
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n")?;
     let status: u16 = head
@@ -421,5 +432,23 @@ mod tests {
             "404 response must not be treated as reachable"
         );
         assert!(st.models.is_empty());
+    }
+
+    #[test]
+    fn test_read_capped_under_limit_reads_all() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 4), Some(data.to_vec()));
+    }
+
+    #[test]
+    fn test_read_capped_exact_limit_reads_all() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 3), Some(data.to_vec()));
+    }
+
+    #[test]
+    fn test_read_capped_over_limit_returns_none() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 2), None);
     }
 }
