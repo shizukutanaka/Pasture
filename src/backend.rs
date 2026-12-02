@@ -947,6 +947,22 @@ fn send_json_post(
     Ok(stream)
 }
 
+const MAX_LOCAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_capped<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, BackendError> {
+    let mut limited = reader.take((limit + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| BackendError::Transport(e.to_string()))?;
+    if out.len() > limit {
+        return Err(BackendError::Protocol(format!(
+            "local backend response exceeds the {limit}-byte read cap"
+        )));
+    }
+    Ok(out)
+}
+
 fn http_post(
     host: &str,
     port: u16,
@@ -954,11 +970,8 @@ fn http_post(
     body: &str,
     timeout: Duration,
 ) -> Result<String, BackendError> {
-    let mut stream = send_json_post(host, port, path, body, timeout)?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| BackendError::Transport(e.to_string()))?;
+    let stream = send_json_post(host, port, path, body, timeout)?;
+    let raw = read_capped(stream, MAX_LOCAL_RESPONSE_BYTES)?;
     let text = String::from_utf8_lossy(&raw).into_owned();
     split_http_body(&text)
         .map(|b| b.to_string())
@@ -1475,5 +1488,23 @@ mod tests {
         // Ollama has no tool_choice; it must not be injected.
         assert!(!body.contains("tool_choice"), "{body}");
         assert!(crate::json::parse(&body).is_ok(), "valid JSON: {body}");
+    }
+
+    #[test]
+    fn test_read_capped_under_limit_reads_all() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 4).unwrap(), data.to_vec());
+    }
+
+    #[test]
+    fn test_read_capped_exact_limit_reads_all() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 3).unwrap(), data.to_vec());
+    }
+
+    #[test]
+    fn test_read_capped_over_limit_errors() {
+        let data = b"abc";
+        assert!(read_capped(&data[..], 2).is_err());
     }
 }
