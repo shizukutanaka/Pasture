@@ -854,6 +854,12 @@ pub fn http_status_error(status: u16, message: String) -> BackendError {
     }
 }
 
+/// Maximum bytes read from a non-2xx response body to build its error snippet.
+/// Only the first 200 chars are used; even 200 four-byte UTF-8 chars fit in
+/// 800 bytes, so 4 KiB preserves the snippet while keeping the read small and
+/// bounded for a hostile or broken backend.
+pub(crate) const MAX_ERROR_SNIPPET_READ_BYTES: usize = 4 * 1024;
+
 /// Read an HTTP SSE response from `reader`, invoking `on_delta` for each text
 /// delta as it arrives, and return the assembled content. Provider-agnostic and
 /// transport-agnostic (works over any `Read`, so the same logic is unit-tested
@@ -878,6 +884,8 @@ pub fn read_sse_body<R: std::io::Read>(
     provider: Provider,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<SseStreamResult, BackendError> {
+    use std::io::Read as _;
+
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 1024];
     // Read until the headers terminator.
@@ -907,7 +915,9 @@ pub fn read_sse_body<R: std::io::Read>(
     let pending = buf[header_end + 4..].to_vec();
     if !(200..300).contains(&status) {
         let mut rest = pending;
-        let _ = reader.read_to_end(&mut rest);
+        rest.truncate(MAX_ERROR_SNIPPET_READ_BYTES);
+        let remaining = (MAX_ERROR_SNIPPET_READ_BYTES - rest.len()) as u64;
+        let _ = (&mut *reader).take(remaining).read_to_end(&mut rest);
         let snippet: String = String::from_utf8_lossy(&rest).chars().take(200).collect();
         return Err(http_status_error(
             status,
@@ -2234,6 +2244,41 @@ data: {\"type\":\"message_stop\"}\n\n";
         let mut cur = std::io::Cursor::new(resp.as_bytes().to_vec());
         let err = read_sse_body(&mut cur, Provider::OpenAI, &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("401"), "{err}");
+    }
+
+    #[test]
+    fn test_read_sse_body_error_body_read_is_capped() {
+        struct CountingCursor {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: usize,
+        }
+
+        impl std::io::Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = std::io::Read::read(&mut self.inner, buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let headers = "HTTP/1.1 500 Internal Server Error\r\n\r\n";
+        let body = "x".repeat(MAX_ERROR_SNIPPET_READ_BYTES * 3);
+        let response = format!("{headers}{body}");
+        let mut reader = CountingCursor {
+            inner: std::io::Cursor::new(response.into_bytes()),
+            bytes_read: 0,
+        };
+
+        let err = read_sse_body(&mut reader, Provider::OpenAI, &mut |_| {}).unwrap_err();
+        assert_eq!(
+            reader.bytes_read,
+            headers.len() + MAX_ERROR_SNIPPET_READ_BYTES,
+            "the error body read must stop at the cap"
+        );
+        let prefix = "transport error: HTTP 500: ";
+        let msg = err.to_string();
+        assert!(msg.starts_with(prefix), "{msg}");
+        assert_eq!(msg[prefix.len()..].chars().count(), 200);
     }
 
     #[test]

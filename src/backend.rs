@@ -993,8 +993,16 @@ fn http_post_streaming(
     timeout: Duration,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<(), BackendError> {
-    let mut stream = send_json_post(host, port, path, body, timeout)?;
+    let stream = send_json_post(host, port, path, body, timeout)?;
+    read_streaming_response(stream, on_line)
+}
 
+/// Read a streaming response from an already-open connection. Split from
+/// `http_post_streaming` so the non-2xx snippet path is testable without a socket.
+fn read_streaming_response<R: Read>(
+    mut stream: R,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<(), BackendError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut header_done = false;
@@ -1023,7 +1031,10 @@ fn http_post_streaming(
                 if !(200..300).contains(&status) {
                     let body_bytes = buf[pos + 4..].to_vec();
                     let mut rest = body_bytes;
-                    let _ = stream.read_to_end(&mut rest);
+                    rest.truncate(crate::cloud::MAX_ERROR_SNIPPET_READ_BYTES);
+                    let remaining =
+                        (crate::cloud::MAX_ERROR_SNIPPET_READ_BYTES - rest.len()) as u64;
+                    let _ = (&mut stream).take(remaining).read_to_end(&mut rest);
                     let snippet: String =
                         String::from_utf8_lossy(&rest).chars().take(200).collect();
                     return Err(crate::cloud::http_status_error(
@@ -1506,5 +1517,42 @@ mod tests {
     fn test_read_capped_over_limit_errors() {
         let data = b"abc";
         assert!(read_capped(&data[..], 2).is_err());
+    }
+
+    #[test]
+    fn test_streaming_error_body_read_is_capped() {
+        struct CountingCursor {
+            inner: std::io::Cursor<Vec<u8>>,
+            bytes_read: usize,
+        }
+
+        impl std::io::Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = std::io::Read::read(&mut self.inner, buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let headers = "HTTP/1.1 500 Internal Server Error\r\n\r\n";
+        let body = "x".repeat(crate::cloud::MAX_ERROR_SNIPPET_READ_BYTES * 3);
+        let response = format!("{headers}{body}");
+        let mut reader = CountingCursor {
+            inner: std::io::Cursor::new(response.into_bytes()),
+            bytes_read: 0,
+        };
+        let mut lines = 0;
+
+        let err = read_streaming_response(&mut reader, &mut |_| lines += 1).unwrap_err();
+        assert_eq!(lines, 0, "error bodies must not be emitted as stream lines");
+        assert_eq!(
+            reader.bytes_read,
+            headers.len() + crate::cloud::MAX_ERROR_SNIPPET_READ_BYTES,
+            "the error body read must stop at the cap"
+        );
+        let prefix = "transport error: HTTP 500: ";
+        let msg = err.to_string();
+        assert!(msg.starts_with(prefix), "{msg}");
+        assert_eq!(msg[prefix.len()..].chars().count(), 200);
     }
 }
