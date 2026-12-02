@@ -36,6 +36,11 @@ const SUMS_ASSET: &str = "SHA256SUMS";
 /// endpoint cannot make the updater buffer unbounded data.
 const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Allowance for the HTTP status line and headers, which are read into
+/// the same buffer as the body before the response is parsed.
+const HEADER_ALLOWANCE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_READ_BYTES: usize = MAX_DOWNLOAD_BYTES + HEADER_ALLOWANCE_BYTES;
+
 /// True only for binaries built by release.yml, which sets
 /// `PASTURE_RELEASE_BUILD=1` in the build environment.
 pub fn is_release_build() -> bool {
@@ -417,6 +422,21 @@ impl HttpResponse {
     }
 }
 
+/// Read at most `limit` bytes, failing rather than buffering beyond it.
+fn read_capped<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take((limit + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if out.len() > limit {
+        return Err(format!(
+            "download exceeds the {limit}-byte response read cap"
+        ));
+    }
+    Ok(out)
+}
+
 /// GET `url`, following redirects, and return the body bytes.
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let mut current = url.to_string();
@@ -484,8 +504,7 @@ fn fetch_once(url: &str) -> Result<HttpResponse, String> {
             stream
                 .write_all(request.as_bytes())
                 .map_err(|e| format!("send to {host}: {e}"))?;
-            stream
-                .read_to_end(&mut raw)
+            raw = read_capped(stream, MAX_RESPONSE_READ_BYTES)
                 .map_err(|e| format!("read from {host}: {e}"))?;
         }
         "https" => https_exchange_bytes(&host, port, request.as_bytes(), &mut raw)?,
@@ -517,8 +536,7 @@ fn https_exchange_bytes(
     stream
         .write_all(request)
         .map_err(|e| format!("send to {host}: {e}"))?;
-    stream
-        .read_to_end(out)
+    *out = read_capped(stream, MAX_RESPONSE_READ_BYTES)
         .map_err(|e| format!("read from {host}: {e}"))?;
     Ok(())
 }
@@ -1212,6 +1230,26 @@ mod tests {
     }
 
     // ---------------- HTTP plumbing ----------------
+
+    #[test]
+    fn test_read_capped_under_limit_reads_all() {
+        let data = b"payload";
+        assert_eq!(read_capped(&data[..], data.len() + 1).unwrap(), data);
+    }
+
+    #[test]
+    fn test_read_capped_exact_limit_reads_all() {
+        let data = b"payload";
+        assert_eq!(read_capped(&data[..], data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn test_read_capped_over_limit_errors() {
+        let data = b"payload";
+        let err = read_capped(&data[..], data.len() - 1).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains("cap"), "{err}");
+    }
 
     #[test]
     fn test_parse_url() {
