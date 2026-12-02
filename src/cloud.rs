@@ -1270,13 +1270,33 @@ pub fn api_key_from_env(provider: Provider) -> Option<String> {
 }
 
 #[cfg(feature = "cloud")]
+const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(any(feature = "cloud", test))]
+fn read_capped<R: std::io::Read>(reader: R, limit: usize) -> Result<Vec<u8>, BackendError> {
+    use std::io::Read;
+
+    let mut limited = reader.take((limit + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| BackendError::Transport(e.to_string()))?;
+    if out.len() > limit {
+        return Err(BackendError::Protocol(format!(
+            "cloud backend response exceeds the {limit}-byte read cap"
+        )));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cloud")]
 pub use transport::HttpsCloudBackend;
 
 #[cfg(feature = "cloud")]
 mod transport {
     use super::*;
     use crate::backend::{Backend, CompletionResponse};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpStream;
 
     /// Cloud backend that performs real HTTPS requests (feature = "cloud").
@@ -1438,11 +1458,8 @@ mod transport {
 
     /// Perform an HTTPS request over TLS, returning the raw response text.
     fn https_exchange(host: &str, request: &[u8]) -> Result<String, BackendError> {
-        let mut stream = tls_send(host, request)?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| BackendError::Transport(e.to_string()))?;
+        let stream = tls_send(host, request)?;
+        let raw = read_capped(stream, MAX_CLOUD_RESPONSE_BYTES)?;
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 }
@@ -2422,5 +2439,23 @@ data: {\"type\":\"message_stop\"}\n\n";
         // arguments should be parsed back to an object (not a string)
         assert!(b.contains("\"location\""), "{b}");
         assert!(crate::json::parse(&b).is_ok(), "valid JSON: {b}");
+    }
+
+    #[test]
+    fn test_read_capped_under_limit_reads_all() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 4).unwrap(), data.to_vec());
+    }
+
+    #[test]
+    fn test_read_capped_exact_limit_reads_all() {
+        let data = b"abc";
+        assert_eq!(read_capped(&data[..], 3).unwrap(), data.to_vec());
+    }
+
+    #[test]
+    fn test_read_capped_over_limit_errors() {
+        let data = b"abc";
+        assert!(read_capped(&data[..], 2).is_err());
     }
 }
