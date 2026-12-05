@@ -860,6 +860,12 @@ pub fn http_status_error(status: u16, message: String) -> BackendError {
 /// bounded for a hostile or broken backend.
 pub(crate) const MAX_ERROR_SNIPPET_READ_BYTES: usize = 4 * 1024;
 
+/// Maximum bytes read from a successful SSE response body. Matches the
+/// non-streaming cloud response cap; unlike that constant this one is always
+/// compiled because `read_sse_body` is part of the provider logic that is
+/// tested without the `cloud` transport feature.
+pub(crate) const MAX_SSE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Read an HTTP SSE response from `reader`, invoking `on_delta` for each text
 /// delta as it arrives, and return the assembled content. Provider-agnostic and
 /// transport-agnostic (works over any `Read`, so the same logic is unit-tested
@@ -929,6 +935,12 @@ pub fn read_sse_body<R: std::io::Read>(
     let mut line_buf: Vec<u8> = Vec::new();
     let mut stream_usage: Option<(u64, u64)> = None;
     let mut tool_acc = ToolCallAccumulator::default();
+    let mut body_bytes_read = pending.len();
+    if body_bytes_read > MAX_SSE_RESPONSE_BYTES {
+        return Err(BackendError::Protocol(format!(
+            "streamed response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte read cap"
+        )));
+    }
     emit_sse_lines(
         provider,
         &mut line_buf,
@@ -944,6 +956,12 @@ pub fn read_sse_body<R: std::io::Read>(
             .map_err(|e| BackendError::Transport(e.to_string()))?;
         if n == 0 {
             break;
+        }
+        body_bytes_read += n;
+        if body_bytes_read > MAX_SSE_RESPONSE_BYTES {
+            return Err(BackendError::Protocol(format!(
+                "streamed response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte read cap"
+            )));
         }
         emit_sse_lines(
             provider,
@@ -2484,6 +2502,52 @@ data: {\"type\":\"message_stop\"}\n\n";
         // arguments should be parsed back to an object (not a string)
         assert!(b.contains("\"location\""), "{b}");
         assert!(crate::json::parse(&b).is_ok(), "valid JSON: {b}");
+    }
+
+    fn padded_sse_response(prefix: &str, body_len: usize) -> Vec<u8> {
+        let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        let mut body = prefix.as_bytes().to_vec();
+        assert!(body.len() <= body_len);
+        // Non-data 1KiB lines exercise raw-byte counting without JSON parsing
+        // or repeatedly rescanning a long partial line.
+        let mut filler_line = vec![b':'; 1_023];
+        filler_line.push(b'\n');
+        while body.len() + filler_line.len() <= body_len {
+            body.extend_from_slice(&filler_line);
+        }
+        body.resize(body_len, b'x');
+        response.extend_from_slice(&body);
+        response
+    }
+
+    fn small_valid_sse_prefix() -> &'static str {
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+         data: [DONE]\n\n"
+    }
+
+    #[test]
+    fn test_read_sse_body_over_read_cap_errors() {
+        let response = padded_sse_response(small_valid_sse_prefix(), MAX_SSE_RESPONSE_BYTES + 1);
+        let mut cur = std::io::Cursor::new(response);
+        let err = read_sse_body(&mut cur, Provider::OpenAI, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(err, crate::backend::BackendError::Protocol(_)),
+            "cap overflow must fail closed as a protocol error: {err}"
+        );
+        assert!(
+            err.to_string().contains(&format!(
+                "streamed response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte read cap"
+            )),
+            "error must name the read cap: {err}"
+        );
+    }
+
+    #[test]
+    fn test_read_sse_body_exact_read_cap_is_accepted() {
+        let response = padded_sse_response(small_valid_sse_prefix(), MAX_SSE_RESPONSE_BYTES);
+        let mut cur = std::io::Cursor::new(response);
+        let r = read_sse_body(&mut cur, Provider::OpenAI, &mut |_| {}).unwrap();
+        assert_eq!(r.content, "hi");
     }
 
     #[test]
