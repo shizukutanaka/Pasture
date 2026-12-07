@@ -729,6 +729,63 @@ Content-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"partial\":",
 }
 
 #[test]
+fn test_truncated_body_at_eof_is_400_not_accepted() {
+    // Content-Length is the request's framing contract. A valid JSON prefix
+    // followed by EOF before the declared length is not the request the client
+    // framed; accepting it turns a transport truncation into a different prompt.
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len() + 10,
+            body
+        ),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+}
+
+#[test]
+fn test_malformed_content_length_is_400_even_on_get() {
+    // A non-numeric Content-Length must not silently become zero: with the body
+    // framing unknown, the only safe answer is 400. Before the guard this GET
+    // returned 200 because the unparsable value was discarded with unwrap_or(0).
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\n\r\n".to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+}
+
+#[test]
+fn test_conflicting_content_lengths_are_400() {
+    // RFC 9110 §8.6: conflicting Content-Length fields make the message framing
+    // indeterminate and the request invalid. Identical duplicates remain legal.
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n"
+            .to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+}
+
+#[test]
+fn test_identical_duplicate_content_lengths_remain_legal() {
+    // RFC 9110 permits duplicate Content-Length fields when all values match;
+    // the strict framing check must reject only indeterminate framing.
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+            .to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+}
+
+#[test]
 fn test_408_before_headers_still_gets_a_trace_id_and_log_line() {
     // Headers never terminate, so nothing about the request is known. The
     // response must still carry a minted X-Request-ID and the Server header,

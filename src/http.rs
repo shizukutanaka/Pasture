@@ -57,6 +57,12 @@ pub(crate) enum ReadOutcome {
     /// The declared or actual body exceeded `MAX_BODY_BYTES` → 413. Always
     /// raised after the header block was parsed, so its head is known.
     TooLarge { head: RejectedHead },
+    /// The request's body framing is malformed → 400. Examples: a non-numeric
+    /// or conflicting Content-Length, or EOF before the declared body length.
+    BadRequest {
+        head: RejectedHead,
+        message: &'static str,
+    },
     /// A socket read timed out before the request completed → 408 (IMP-timeout).
     /// `head` is `None` when the timeout hit before the headers were complete.
     TimedOut { head: Option<RejectedHead> },
@@ -236,7 +242,7 @@ pub(crate) fn read_request(
 
     // HTTP/1.1 defaults to keep-alive; HTTP/1.0 defaults to close.
     let http11 = request_line.contains("HTTP/1.1");
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut auth: Option<String> = None;
     let mut origin: Option<String> = None;
     let mut host: Option<String> = None;
@@ -259,7 +265,48 @@ pub(crate) fn read_request(
         }
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
+            let raw = v.trim();
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(ReadOutcome::BadRequest {
+                    head: RejectedHead {
+                        method,
+                        path,
+                        origin,
+                        request_id,
+                    },
+                    message: "malformed Content-Length header",
+                });
+            }
+            let n = match raw.parse::<usize>() {
+                Ok(n) => n,
+                // Digit-only but beyond usize: no representable body cap could
+                // admit it on this platform, so the size-limit answer is 413.
+                Err(_) => {
+                    return Ok(ReadOutcome::TooLarge {
+                        head: RejectedHead {
+                            method,
+                            path,
+                            origin,
+                            request_id,
+                        },
+                    })
+                }
+            };
+            if let Some(previous) = content_length {
+                if previous != n {
+                    return Ok(ReadOutcome::BadRequest {
+                        head: RejectedHead {
+                            method,
+                            path,
+                            origin,
+                            request_id,
+                        },
+                        message: "conflicting Content-Length headers",
+                    });
+                }
+            } else {
+                content_length = Some(n);
+            }
         } else if let Some(v) = lower.strip_prefix("content-type:") {
             content_type = Some(v.trim().to_string());
         } else if lower.starts_with("authorization:") {
@@ -317,6 +364,8 @@ pub(crate) fn read_request(
         request_id: request_id.clone(),
     };
 
+    let content_length = content_length.unwrap_or(0);
+
     // Reject oversized bodies before reading them (DoS guard, SPEC §7).
     if content_length > max_body_bytes {
         return Ok(ReadOutcome::TooLarge { head: head() });
@@ -325,7 +374,9 @@ pub(crate) fn read_request(
     // The body starts right after the \r\n\r\n. bytes already in conn_buf
     // past that offset are part of the body (or a pipelined next request).
     let body_start = header_end + 4;
-    let body_end = body_start + content_length;
+    let Some(body_end) = body_start.checked_add(content_length) else {
+        return Ok(ReadOutcome::TooLarge { head: head() });
+    };
 
     // Read more bytes until we have the full body.
     while conn_buf.len() < body_end {
@@ -335,7 +386,10 @@ pub(crate) fn read_request(
             Err(e) => return Err(e),
         };
         if n == 0 {
-            break;
+            return Ok(ReadOutcome::BadRequest {
+                head: head(),
+                message: "request body ended before the declared Content-Length",
+            });
         }
         conn_buf.extend_from_slice(&chunk[..n]);
         if conn_buf.len() > body_end + max_body_bytes {
