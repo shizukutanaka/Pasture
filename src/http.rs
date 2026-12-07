@@ -695,9 +695,6 @@ pub(crate) fn read_request(
                 });
             }
             conn_buf.extend_from_slice(&chunk[..n]);
-            if conn_buf.len() > body_end + max_body_bytes {
-                return Ok(ReadOutcome::TooLarge { head: head() });
-            }
         }
 
         // Extract exactly content_length body bytes.

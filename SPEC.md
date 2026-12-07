@@ -1,6 +1,6 @@
 # Pasture — Specification (SPEC.md)
 
-Version: tracks `Cargo.toml` (**0.28.0**, current through ADR-289). Status:
+Version: tracks `Cargo.toml` (**0.28.0**, current through ADR-291). Status:
 normative for the HTTP API and routing engine; descriptive for the CLI. Keywords
 **MUST**, **SHOULD**, **MAY** per RFC 2119.
 
@@ -460,9 +460,11 @@ false negative = data leak (unacceptable).
 
 - The proxy MUST cap the request **header** block (1 MiB) and the request **body**
   (`MAX_BODY_BYTES`, 16 MiB). A `Content-Length` over the cap, or a body that grows
-  past it, MUST yield `413` (not unbounded reads) — DoS hardening (IMP-21). A header
-  block over 1 MiB or over 1000 fields MUST yield `431 Request Header Fields Too Large`
-  (RFC 6585 §5) rather than a silent close (ADR-278).
+  past it, MUST yield `413` (not unbounded reads) — DoS hardening (IMP-21). Only
+  bytes framed as part of the current request body count toward that cap; bytes read
+  ahead for a pipelined next request MUST NOT be treated as body growth (ADR-291).
+  A header block over 1 MiB or over 1000 fields MUST yield `431 Request Header Fields
+  Too Large` (RFC 6585 §5) rather than a silent close (ADR-278).
 - **Header field syntax (ADR-290).** Every request header field and chunked
   trailer field MUST match HTTP field-line syntax: a non-empty token field-name
   immediately followed by `:`, no leading whitespace/obsolete line folding, and
