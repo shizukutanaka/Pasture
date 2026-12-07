@@ -989,15 +989,181 @@ fn http_post(
 ) -> Result<String, BackendError> {
     let stream = send_json_post(host, port, path, body, timeout)?;
     let raw = read_capped(stream, MAX_LOCAL_RESPONSE_BYTES)?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    split_http_body(&text)
-        .map(|b| b.to_string())
-        .ok_or_else(|| BackendError::Protocol("no HTTP body separator found".to_string()))
+    let body = parse_local_response_body(&raw)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Return the body portion of a raw HTTP response (after the header break).
-fn split_http_body(response: &str) -> Option<&str> {
-    response.split_once("\r\n\r\n").map(|(_, body)| body)
+/// Parse the body of a buffered local-backend HTTP response according to its
+/// framing headers. The request asks for `Connection: close`; even so, a
+/// response framed by Content-Length or chunked transfer encoding must end
+/// exactly where that framing says it ends. Treating every byte through EOF as
+/// body both rejects valid chunked responses and accepts truncated or overlong
+/// Content-Length responses.
+fn parse_local_response_body(raw: &[u8]) -> Result<Vec<u8>, BackendError> {
+    let mut message = raw;
+    loop {
+        let split = find_subslice(message, b"\r\n\r\n")
+            .ok_or_else(|| BackendError::Protocol("no HTTP body separator found".to_string()))?;
+        let head = String::from_utf8_lossy(&message[..split]);
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| BackendError::Protocol("bad HTTP status line".to_string()))?;
+        let mut headers = Vec::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').ok_or_else(|| {
+                BackendError::Protocol("malformed HTTP response header line".to_string())
+            })?;
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(BackendError::Protocol(
+                    "malformed HTTP response header line".to_string(),
+                ));
+            }
+            headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
+        }
+        let body = &message[split + 4..];
+        // Interim responses are header-only; the final response follows them.
+        if (100..200).contains(&status) {
+            message = body;
+            continue;
+        }
+        return framed_response_body(&headers, body);
+    }
+}
+
+fn framed_response_body(
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Vec<u8>, BackendError> {
+    let has_transfer_encoding = headers.iter().any(|(k, _)| k == "transfer-encoding");
+    let transfer_codings: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k == "transfer-encoding")
+        .flat_map(|(_, v)| v.split(','))
+        .map(|coding| coding.trim().to_ascii_lowercase())
+        .filter(|coding| !coding.is_empty())
+        .collect();
+    if has_transfer_encoding && transfer_codings.is_empty() {
+        return Err(BackendError::Protocol(
+            "malformed upstream response Transfer-Encoding".to_string(),
+        ));
+    }
+
+    let mut content_lengths = Vec::new();
+    for (_, value) in headers.iter().filter(|(k, _)| k == "content-length") {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(BackendError::Protocol(
+                    "malformed upstream response Content-Length".to_string(),
+                ));
+            }
+            content_lengths.push(part.parse::<usize>().map_err(|_| {
+                BackendError::Protocol("malformed upstream response Content-Length".to_string())
+            })?);
+        }
+    }
+    let content_length = content_lengths.first().copied();
+    if content_lengths.iter().any(|n| Some(*n) != content_length) {
+        return Err(BackendError::Protocol(
+            "conflicting upstream response Content-Length headers".to_string(),
+        ));
+    }
+
+    if !transfer_codings.is_empty() {
+        if content_length.is_some() {
+            return Err(BackendError::Protocol(
+                "upstream response uses both Transfer-Encoding and Content-Length".to_string(),
+            ));
+        }
+        if transfer_codings.len() != 1 || transfer_codings[0] != "chunked" {
+            return Err(BackendError::Protocol(
+                "unsupported upstream response Transfer-Encoding".to_string(),
+            ));
+        }
+        return decode_chunked_response_body(body);
+    }
+
+    if let Some(declared) = content_length {
+        if body.len() != declared {
+            return Err(BackendError::Protocol(format!(
+                "upstream response Content-Length mismatch: declared {declared} bytes, got {}",
+                body.len()
+            )));
+        }
+    }
+    Ok(body.to_vec())
+}
+
+/// Decode a chunked upstream response body, requiring the terminal zero chunk
+/// and its final CRLF. EOF anywhere inside the frame is a protocol error rather
+/// than a close-delimited completion.
+fn decode_chunked_response_body(body: &[u8]) -> Result<Vec<u8>, BackendError> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let eol = find_subslice(rest, b"\r\n").ok_or_else(|| {
+            BackendError::Protocol("chunked response missing chunk size line".to_string())
+        })?;
+        let size_line = std::str::from_utf8(&rest[..eol]).map_err(|_| {
+            BackendError::Protocol("chunked response has malformed chunk size".to_string())
+        })?;
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() {
+            return Err(BackendError::Protocol(
+                "chunked response has malformed chunk size".to_string(),
+            ));
+        }
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            BackendError::Protocol("chunked response has malformed chunk size".to_string())
+        })?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            // Consume optional trailer fields line by line until the empty
+            // line that terminates the chunked body.
+            loop {
+                if rest.len() < 2 {
+                    return Err(BackendError::Protocol(
+                        "chunked response missing terminal CRLF".to_string(),
+                    ));
+                }
+                if rest.starts_with(b"\r\n") {
+                    rest = &rest[2..];
+                    break;
+                }
+                let trailer_eol = find_subslice(rest, b"\r\n").ok_or_else(|| {
+                    BackendError::Protocol("chunked response missing terminal CRLF".to_string())
+                })?;
+                rest = &rest[trailer_eol + 2..];
+            }
+            if !rest.is_empty() {
+                return Err(BackendError::Protocol(
+                    "chunked response has trailing bytes after terminal chunk".to_string(),
+                ));
+            }
+            return Ok(out);
+        }
+        let needed = size.checked_add(2).ok_or_else(|| {
+            BackendError::Protocol("chunked response chunk size overflow".to_string())
+        })?;
+        if rest.len() < needed {
+            return Err(BackendError::Protocol(format!(
+                "chunked response truncated: declared {size} bytes, got {}",
+                rest.len()
+            )));
+        }
+        out.extend_from_slice(&rest[..size]);
+        if &rest[size..size + 2] != b"\r\n" {
+            return Err(BackendError::Protocol(
+                "chunked response chunk missing trailing CRLF".to_string(),
+            ));
+        }
+        rest = &rest[size + 2..];
+    }
 }
 
 /// Minimal streaming HTTP POST: invokes `on_line` for each `\n`-terminated body
@@ -1336,14 +1502,14 @@ mod tests {
     }
 
     #[test]
-    fn test_split_http_body_after_headers() {
-        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
-        assert_eq!(split_http_body(resp), Some("{\"ok\":true}"));
+    fn test_parse_local_response_body_after_headers() {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+        assert_eq!(parse_local_response_body(resp).unwrap(), b"{\"ok\":true}");
     }
 
     #[test]
-    fn test_split_http_body_none_when_no_break() {
-        assert_eq!(split_http_body("HTTP/1.1 200 OK"), None);
+    fn test_parse_local_response_body_errors_when_no_break() {
+        assert!(parse_local_response_body(b"HTTP/1.1 200 OK").is_err());
     }
 
     #[test]
@@ -1435,6 +1601,92 @@ mod tests {
             std::io::Write::write_all(&mut sock, response.as_bytes()).unwrap();
         });
         port
+    }
+
+    fn ollama_response_payload() -> &'static str {
+        r#"{"message":{"role":"assistant","content":"framed"},"done":true,"prompt_eval_count":7,"eval_count":3}"#
+    }
+
+    fn complete_against_raw_response(response: String) -> Result<CompletionResponse, BackendError> {
+        let port = spawn_raw_response(response);
+        let backend = OllamaBackend::new("127.0.0.1", port, "m", std::time::Duration::from_secs(2));
+        backend.complete(&req())
+    }
+
+    #[test]
+    fn test_ollama_nonstream_exact_content_length_succeeds() {
+        let payload = ollama_response_payload();
+        let resp = complete_against_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ))
+        .unwrap();
+        assert_eq!(resp.content, "framed");
+        assert_eq!((resp.prompt_tokens, resp.completion_tokens), (7, 3));
+    }
+
+    #[test]
+    fn test_ollama_nonstream_close_delimited_response_still_succeeds() {
+        let payload = ollama_response_payload();
+        let resp = complete_against_raw_response(format!(
+            "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{payload}"
+        ))
+        .unwrap();
+        assert_eq!(resp.content, "framed");
+    }
+
+    #[test]
+    fn test_ollama_nonstream_valid_chunked_response_is_decoded() {
+        let payload = ollama_response_payload();
+        let split = 31;
+        let (first, second) = payload.split_at(split);
+        let chunked = format!(
+            "{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+            first.len(),
+            second.len()
+        );
+        let resp = complete_against_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunked}"
+        ))
+        .unwrap();
+        assert_eq!(resp.content, "framed");
+        assert_eq!((resp.prompt_tokens, resp.completion_tokens), (7, 3));
+    }
+
+    #[test]
+    fn test_ollama_nonstream_content_length_mismatch_is_protocol_error() {
+        let payload = ollama_response_payload();
+        for declared in [payload.len() + 5, payload.len() - 5] {
+            let err = complete_against_raw_response(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{payload}"
+            ))
+            .unwrap_err();
+            match err {
+                BackendError::Protocol(m) => {
+                    assert!(m.contains("Content-Length"), "{m}")
+                }
+                other => panic!("expected protocol error, got {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_ollama_nonstream_incomplete_chunked_response_is_protocol_error() {
+        let payload = ollama_response_payload();
+        let missing_zero_chunk = format!("{:x}\r\n{payload}\r\n", payload.len());
+        let truncated_chunk = format!("{:x}\r\nshort\r\n0\r\n\r\n", payload.len());
+        for chunked in [missing_zero_chunk, truncated_chunk] {
+            let err = complete_against_raw_response(format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunked}"
+            ))
+            .unwrap_err();
+            match err {
+                BackendError::Protocol(m) => {
+                    assert!(m.contains("chunked response"), "{m}")
+                }
+                other => panic!("expected protocol error, got {other}"),
+            }
+        }
     }
 
     #[test]
