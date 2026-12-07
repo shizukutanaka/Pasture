@@ -329,6 +329,10 @@ fn read_chunked_body(
                     conn_buf.drain(..pos + 2);
                     return Ok(ChunkedRead::Complete(body));
                 }
+                let trailer = String::from_utf8_lossy(&conn_buf[pos..trailer_end]);
+                if let Some(message) = header_field_line_error(&trailer) {
+                    return Ok(ChunkedRead::Bad(message));
+                }
                 pos = trailer_end + 2;
             }
         }
@@ -363,6 +367,43 @@ fn read_chunked_body(
         conn_buf.drain(..chunk_end);
         pos = 0;
     }
+}
+
+fn is_header_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn header_field_line_error(line: &str) -> Option<&'static str> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return Some("obsolete folded header line");
+    }
+    let Some((name, value)) = line.split_once(':') else {
+        return Some("header field line has no colon");
+    };
+    if name.is_empty() || !name.bytes().all(is_header_name_char) {
+        return Some("malformed header field name");
+    }
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Some("control character in header field value");
+    }
+    None
 }
 
 /// Read one HTTP/1.x request from `stream`, using `conn_buf` as a persistent
@@ -404,7 +445,7 @@ pub(crate) fn read_request(
     };
 
     let header_text = String::from_utf8_lossy(&conn_buf[..header_end]).into_owned();
-    let mut lines = header_text.lines();
+    let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -432,6 +473,17 @@ pub(crate) fn read_request(
                     origin,
                     request_id,
                 }),
+            });
+        }
+        if let Some(message) = header_field_line_error(line) {
+            return Ok(ReadOutcome::BadRequest {
+                head: RejectedHead {
+                    method,
+                    path,
+                    origin,
+                    request_id,
+                },
+                message,
             });
         }
         let lower = line.to_ascii_lowercase();

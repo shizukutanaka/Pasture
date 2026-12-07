@@ -463,6 +463,14 @@ false negative = data leak (unacceptable).
   past it, MUST yield `413` (not unbounded reads) — DoS hardening (IMP-21). A header
   block over 1 MiB or over 1000 fields MUST yield `431 Request Header Fields Too Large`
   (RFC 6585 §5) rather than a silent close (ADR-278).
+- **Header field syntax (ADR-290).** Every request header field and chunked
+  trailer field MUST match HTTP field-line syntax: a non-empty token field-name
+  immediately followed by `:`, no leading whitespace/obsolete line folding, and
+  no control characters in the value other than HTAB. A line with no colon, an
+  empty or malformed field-name, whitespace before the colon, an obs-folded or
+  whitespace-only line, or a bare CR/LF/control byte in the value MUST yield
+  `400` rather than being silently ignored. Empty field values and HTAB inside
+  a value remain legal.
 - **Request body framing (ADR-289).** The proxy MUST implement the mandatory
   `Transfer-Encoding: chunked` framing (RFC 9112 §6.1/§7.1), including chunk
   extensions and trailer fields for framing purposes (their metadata is discarded),

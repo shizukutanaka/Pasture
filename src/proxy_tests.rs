@@ -747,6 +747,121 @@ fn test_truncated_body_at_eof_is_400_not_accepted() {
 }
 
 #[test]
+fn test_header_line_without_colon_is_400() {
+    for bad in ["BrokenHeader", "X-Test\tvalue"] {
+        let p = proxy_with(true, false, 100, "unused");
+        let resp = roundtrip_raw(
+            p,
+            format!("GET /health HTTP/1.1\r\nHost: x\r\n{bad}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{bad}: {resp}");
+        assert!(
+            resp.contains("header field line has no colon"),
+            "{bad}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn test_obs_folded_header_line_is_400() {
+    for bad in [" two", "\ttwo"] {
+        let p = proxy_with(true, false, 100, "unused");
+        let resp = roundtrip_raw(
+            p,
+            format!(
+                "GET /health HTTP/1.1\r\nHost: x\r\nX-Test: one\r\n{bad}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{bad:?}: {resp}");
+        assert!(
+            resp.contains("obsolete folded header line"),
+            "{bad:?}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn test_whitespace_only_header_line_is_400() {
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\n   \r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+    assert!(resp.contains("obsolete folded header line"), "{resp}");
+}
+
+#[test]
+fn test_whitespace_before_header_colon_is_400() {
+    for bad in ["X-Test : value", "X-Test\t: value"] {
+        let p = proxy_with(true, false, 100, "unused");
+        let resp = roundtrip_raw(
+            p,
+            format!("GET /health HTTP/1.1\r\nHost: x\r\n{bad}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{bad}: {resp}");
+        assert!(
+            resp.contains("malformed header field name"),
+            "{bad}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn test_empty_header_field_name_is_400() {
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\n: value\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+    assert!(resp.contains("malformed header field name"), "{resp}");
+}
+
+#[test]
+fn test_empty_value_and_tab_inside_header_value_remain_legal() {
+    for line in ["X-Empty:", "X-Test: a\tb"] {
+        let p = proxy_with(true, false, 100, "unused");
+        let resp = roundtrip_raw(
+            p,
+            format!("GET /health HTTP/1.1\r\nHost: x\r\n{line}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{line}: {resp}");
+    }
+}
+
+#[test]
+fn test_bare_cr_or_lf_inside_header_value_is_400() {
+    for bad in [
+        "X-Test: a\rX-Request-ID: injected",
+        "X-Test: a\nX-Request-ID: injected",
+    ] {
+        let p = proxy_with(true, false, 100, "unused");
+        let resp = roundtrip_raw(
+            p,
+            format!("GET /health HTTP/1.1\r\nHost: x\r\n{bad}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{bad:?}: {resp}");
+        assert!(
+            resp.contains("control character in header field value"),
+            "{bad:?}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn test_malformed_chunk_trailer_field_line_is_400() {
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nBrokenTrailer\r\n\r\n"
+            .to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+    assert!(resp.contains("header field line has no colon"), "{resp}");
+}
+
+#[test]
 fn test_malformed_content_length_is_400_even_on_get() {
     // A non-numeric Content-Length must not silently become zero: with the body
     // framing unknown, the only safe answer is 400. Before the guard this GET

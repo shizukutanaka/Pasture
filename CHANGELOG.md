@@ -67,6 +67,13 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ### Fixed
 
+- **Request header field-line validation** (ADR-290): malformed header or
+  chunked-trailer lines are no longer silently discarded. Lines without a
+  colon, obs-folded/whitespace-only continuations, empty or whitespace-padded
+  field-names, and control bytes other than HTAB in values now receive a
+  reasoned 400. Header parsing uses CRLF as the only line boundary, so a bare
+  LF can no longer manufacture an additional header; empty values and tabs
+  inside values remain valid.
 - **Request `Transfer-Encoding` framing** (ADR-289): `Transfer-Encoding:
   chunked` is now decoded instead of ignored, so chunk bytes can no longer be
   mistaken for the next pipelined request. Chunk extensions and trailers are
