@@ -3404,6 +3404,9 @@ impl Proxy {
                 ReadOutcome::BadRequest { head, message } => {
                     return self.reject_early(stream, 400, message, Some(head));
                 }
+                ReadOutcome::UnsupportedFraming { head, message } => {
+                    return self.reject_early(stream, 501, message, Some(head));
+                }
                 ReadOutcome::TimedOut { head } => {
                     return self.reject_early(stream, 408, "request timed out", head);
                 }

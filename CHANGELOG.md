@@ -65,6 +65,17 @@ Format follows Keep a Changelog; versioning follows SemVer.
   non-streaming (same deliberate scope as the Responses shim). Ported from
   RekAI in the local-LLM consolidation.
 
+### Fixed
+
+- **Request `Transfer-Encoding` framing** (ADR-289): `Transfer-Encoding:
+  chunked` is now decoded instead of ignored, so chunk bytes can no longer be
+  mistaken for the next pipelined request. Chunk extensions and trailers are
+  consumed for framing; the decoded body remains subject to
+  `PASTURE_MAX_BODY_BYTES`. Combining `Transfer-Encoding` with
+  `Content-Length`, non-final or duplicated `chunked`, and malformed or
+  truncated chunk framing are rejected with 400; unsupported codings layered
+  before final `chunked` receive 501.
+
 ### Changed
 
 - **Release binaries now include the `cloud` feature** (IMP-76, ADR-285):
