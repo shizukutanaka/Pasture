@@ -3,7 +3,7 @@
 //! `proxy`, so `use super::*` and private-item access work unchanged).
 
 use super::*;
-use crate::backend::{EmbeddingsResponse, MockBackend};
+use crate::backend::{EmbeddingsResponse, MockBackend, OllamaBackend};
 
 fn proxy_with(local: bool, cloud: bool, threshold: usize, log: &str) -> Proxy {
     let engine = RoutingEngine::new(threshold, local, cloud);
@@ -2325,6 +2325,74 @@ fn test_roundtrip_stream_omits_usage_by_default() {
     assert_eq!(status, 200);
     assert!(!resp.contains("\"usage\""), "should not emit usage: {resp}");
     assert!(resp.contains("data: [DONE]"), "{resp}");
+}
+
+#[test]
+fn test_streaming_upstream_eof_before_done_is_error_not_finish_stop() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&data, b"\r\n\r\n") {
+                break pos;
+            }
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        };
+        let headers = String::from_utf8_lossy(&data[..header_end]).into_owned();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while data.len() < header_end + 4 + content_len {
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        }
+        let delta = r#"{"message":{"role":"assistant","content":"partial"},"done":false}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{delta}\n");
+        sock.write_all(response.as_bytes()).unwrap();
+    });
+    let log = tmp_log();
+    let engine = RoutingEngine::new(100, true, false);
+    let backend = OllamaBackend::new(
+        "127.0.0.1",
+        upstream_port,
+        "m",
+        std::time::Duration::from_secs(2),
+    );
+    let p = Proxy::new(engine, Some(Box::new(backend)), None, &log);
+    let body = r#"{"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, resp) = roundtrip(p, http_post("/v1/chat/completions", body));
+    assert_eq!(
+        status, 200,
+        "SSE status is committed before upstream EOF: {resp}"
+    );
+    assert!(
+        resp.contains("partial"),
+        "the emitted prefix remains visible: {resp}"
+    );
+    assert!(resp.contains("stream ended before completion"), "{resp}");
+    assert!(resp.contains("upstream_error"), "{resp}");
+    assert!(
+        !resp.contains("\"finish_reason\":\"stop\""),
+        "truncated upstream must not be reported as a normal stop: {resp}"
+    );
+    assert!(
+        !resp.contains("\"usage\""),
+        "truncated upstream must not emit a final usage accounting: {resp}"
+    );
+    let _ = std::fs::remove_file(&log);
 }
 
 #[test]

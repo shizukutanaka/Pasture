@@ -935,13 +935,14 @@ pub fn read_sse_body<R: std::io::Read>(
     let mut line_buf: Vec<u8> = Vec::new();
     let mut stream_usage: Option<(u64, u64)> = None;
     let mut tool_acc = ToolCallAccumulator::default();
+    let mut saw_done = false;
     let mut body_bytes_read = pending.len();
     if body_bytes_read > MAX_SSE_RESPONSE_BYTES {
         return Err(BackendError::Protocol(format!(
             "streamed response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte read cap"
         )));
     }
-    emit_sse_lines(
+    saw_done |= emit_sse_lines(
         provider,
         &mut line_buf,
         &pending,
@@ -963,7 +964,7 @@ pub fn read_sse_body<R: std::io::Read>(
                 "streamed response exceeds the {MAX_SSE_RESPONSE_BYTES}-byte read cap"
             )));
         }
-        emit_sse_lines(
+        saw_done |= emit_sse_lines(
             provider,
             &mut line_buf,
             &chunk[..n],
@@ -978,6 +979,11 @@ pub fn read_sse_body<R: std::io::Read>(
     // emptiness check must consider both (ADR-178).
     if content.is_empty() && tool_calls.is_none() {
         return Err(BackendError::Protocol("empty stream".into()));
+    }
+    if !saw_done {
+        return Err(BackendError::Protocol(
+            "stream ended before completion".into(),
+        ));
     }
     Ok(SseStreamResult {
         content,
@@ -994,7 +1000,8 @@ fn emit_sse_lines(
     on_delta: &mut dyn FnMut(&str),
     stream_usage: &mut Option<(u64, u64)>,
     tool_acc: &mut ToolCallAccumulator,
-) {
+) -> bool {
+    let mut saw_done = false;
     line_buf.extend_from_slice(incoming);
     while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = line_buf.drain(..=pos).collect();
@@ -1004,6 +1011,7 @@ fn emit_sse_lines(
                 content.push_str(&d);
                 on_delta(&d);
             }
+            Some(OpenAiStreamEvent::Done) => saw_done = true,
             Some(OpenAiStreamEvent::Usage(p, c)) => {
                 // Merge partial usage: a non-zero field overwrites. OpenAI sends
                 // both counts in one event; Anthropic splits them across
@@ -1017,6 +1025,7 @@ fn emit_sse_lines(
             _ => {}
         }
     }
+    saw_done
 }
 
 fn find_crlf2(buf: &[u8]) -> Option<usize> {
@@ -2154,6 +2163,22 @@ data: [DONE]\n\n";
         let r = read_sse_body(&mut cur, Provider::OpenAI, &mut |_| {}).unwrap();
         assert_eq!(r.content, "hi");
         assert_eq!(r.usage, Some((5, 2)));
+    }
+
+    #[test]
+    fn test_read_sse_body_eof_before_done_is_protocol_error() {
+        let resp = "HTTP/1.1 200 OK\r\n\r\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+        let mut cur = std::io::Cursor::new(resp.as_bytes().to_vec());
+        let mut got = String::new();
+        let err = read_sse_body(&mut cur, Provider::OpenAI, &mut |d| got.push_str(d)).unwrap_err();
+        assert_eq!(got, "partial");
+        match err {
+            crate::backend::BackendError::Protocol(m) => {
+                assert!(m.contains("stream ended before completion"), "{m}")
+            }
+            other => panic!("expected protocol error, got {other}"),
+        }
     }
 
     #[test]

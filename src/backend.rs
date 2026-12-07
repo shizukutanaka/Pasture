@@ -662,6 +662,7 @@ impl Backend for OllamaBackend {
         let body = Self::build_body_streaming(req);
         let mut content = String::new();
         let mut reported: (Option<u64>, Option<u64>) = (None, None);
+        let mut saw_done = false;
         http_post_streaming(
             &self.host,
             self.port,
@@ -669,9 +670,13 @@ impl Backend for OllamaBackend {
             &body,
             self.timeout,
             &mut |line| {
-                if let Some(OllamaStreamEvent::Delta(d)) = parse_ollama_stream_line(line) {
-                    content.push_str(&d);
-                    on_delta(&d);
+                match parse_ollama_stream_line(line) {
+                    Some(OllamaStreamEvent::Delta(d)) => {
+                        content.push_str(&d);
+                        on_delta(&d);
+                    }
+                    Some(OllamaStreamEvent::Done) => saw_done = true,
+                    None => {}
                 }
                 // ADR-255: the final frame (done:true) carries the real counts.
                 let (p, c) = Self::parse_usage(line);
@@ -682,6 +687,11 @@ impl Backend for OllamaBackend {
         )?;
         if content.is_empty() {
             return Err(BackendError::Protocol("empty stream".to_string()));
+        }
+        if !saw_done {
+            return Err(BackendError::Protocol(
+                "stream ended before completion".to_string(),
+            ));
         }
         let prompt_tokens = reported
             .0
@@ -834,6 +844,7 @@ impl Backend for OpenAiCompatBackend {
         let mut content = String::new();
         let mut stream_usage: Option<(u64, u64)> = None;
         let mut tool_acc = crate::cloud::ToolCallAccumulator::default();
+        let mut saw_done = false;
         http_post_streaming(
             &self.host,
             self.port,
@@ -846,13 +857,14 @@ impl Backend for OpenAiCompatBackend {
                         content.push_str(&d);
                         on_delta(&d);
                     }
+                    Some(crate::cloud::OpenAiStreamEvent::Done) => saw_done = true,
                     Some(crate::cloud::OpenAiStreamEvent::Usage(p, c)) => {
                         stream_usage = Some((p, c));
                     }
                     Some(crate::cloud::OpenAiStreamEvent::ToolCallDelta(frag)) => {
                         tool_acc.push(&frag); // accumulate streamed tool_calls (ADR-178)
                     }
-                    _ => {}
+                    None => {}
                 }
             },
         )?;
@@ -860,6 +872,11 @@ impl Backend for OpenAiCompatBackend {
         // A pure tool-call stream has empty content but a tool_calls array (ADR-178).
         if content.is_empty() && tool_calls.is_none() {
             return Err(BackendError::Protocol("empty stream".to_string()));
+        }
+        if !saw_done {
+            return Err(BackendError::Protocol(
+                "stream ended before completion".to_string(),
+            ));
         }
         // Use actual usage from the stream; fall back to estimate only if the
         // backend did not send a usage chunk (ADR-173).
@@ -1377,6 +1394,110 @@ mod tests {
         emit_lines(&mut buf, &mut |l| lines.push(l.to_string()));
         assert_eq!(lines, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(buf, b"partial");
+    }
+
+    fn read_http_request(sock: &mut std::net::TcpStream) {
+        use std::io::Read as _;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&data, b"\r\n\r\n") {
+                break pos;
+            }
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        };
+        let headers = String::from_utf8_lossy(&data[..header_end]).into_owned();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while data.len() < header_end + 4 + content_len {
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    fn spawn_raw_response(response: String) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            read_http_request(&mut sock);
+            std::io::Write::write_all(&mut sock, response.as_bytes()).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn test_ollama_stream_eof_before_done_is_protocol_error() {
+        let delta = r#"{"message":{"role":"assistant","content":"partial"},"done":false}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{delta}\n"
+        ));
+        let backend = OllamaBackend::new("127.0.0.1", port, "m", std::time::Duration::from_secs(2));
+        let mut chunks = Vec::new();
+        let err = backend
+            .stream_complete(&req(), &mut |d| chunks.push(d.to_string()))
+            .unwrap_err();
+        assert_eq!(chunks, vec!["partial".to_string()]);
+        match err {
+            BackendError::Protocol(m) => {
+                assert!(m.contains("stream ended before completion"), "{m}")
+            }
+            other => panic!("expected protocol error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn test_ollama_stream_with_done_frame_still_succeeds() {
+        let delta = r#"{"message":{"role":"assistant","content":"partial"},"done":false}"#;
+        let done = r#"{"done":true,"prompt_eval_count":5,"eval_count":2}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{delta}\n{done}\n"
+        ));
+        let backend = OllamaBackend::new("127.0.0.1", port, "m", std::time::Duration::from_secs(2));
+        let mut chunks = Vec::new();
+        let resp = backend
+            .stream_complete(&req(), &mut |d| chunks.push(d.to_string()))
+            .unwrap();
+        assert_eq!(chunks, vec!["partial".to_string()]);
+        assert_eq!(resp.content, "partial");
+        assert_eq!((resp.prompt_tokens, resp.completion_tokens), (5, 2));
+    }
+
+    #[test]
+    fn test_openai_compat_stream_eof_before_done_is_protocol_error() {
+        let delta = r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{delta}\n\n"
+        ));
+        let backend = OpenAiCompatBackend::new(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            "m",
+            std::time::Duration::from_secs(2),
+        );
+        let mut chunks = Vec::new();
+        let err = backend
+            .stream_complete(&req(), &mut |d| chunks.push(d.to_string()))
+            .unwrap_err();
+        assert_eq!(chunks, vec!["partial".to_string()]);
+        match err {
+            BackendError::Protocol(m) => {
+                assert!(m.contains("stream ended before completion"), "{m}")
+            }
+            other => panic!("expected protocol error, got {other}"),
+        }
     }
 
     #[test]
