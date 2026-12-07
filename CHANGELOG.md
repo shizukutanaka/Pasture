@@ -67,6 +67,11 @@ Format follows Keep a Changelog; versioning follows SemVer.
 
 ### Fixed
 
+- **Request-body cap with pipelining** (ADR-291): bytes read ahead beyond the
+  declared `Content-Length` are again treated as the next pipelined request,
+  not as growth of the current body. A valid maximum-sized POST followed by a
+  pipelined request no longer receives a spurious 413 when TCP segmentation
+  delivers the body remainder and the next request in one read.
 - **Request header field-line validation** (ADR-290): malformed header or
   chunked-trailer lines are no longer silently discarded. Lines without a
   colon, obs-folded/whitespace-only continuations, empty or whitespace-padded

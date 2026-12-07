@@ -747,6 +747,49 @@ fn test_truncated_body_at_eof_is_400_not_accepted() {
 }
 
 #[test]
+fn test_pipelined_bytes_after_exact_cap_body_are_not_counted_as_body() {
+    // A read may overshoot the end of the current body because TCP segmentation
+    // does not follow HTTP message boundaries. Bytes beyond Content-Length are
+    // the next pipelined request, not part of this body, so they must not count
+    // toward this request's body-size limit.
+    let body = format!(
+        "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"x\":\"{}\"}}",
+        "p".repeat(12)
+    );
+    assert_eq!(body.len(), 64);
+    let p = proxy_with(true, false, 100, "unused").with_max_body_bytes(64);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = std::thread::spawn(move || {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        let head = format!(
+            "POST /v1/route HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        c.write_all(format!("{}{}", head, &body[..20]).as_bytes())
+            .unwrap();
+        // Let the proxy block in the body-read loop, then make the rest of the
+        // body and the pipelined request arrive in the same TCP segment.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let next = format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+            "q".repeat(100)
+        );
+        c.write_all(format!("{}{}", &body[20..], next).as_bytes())
+            .unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        resp
+    });
+    let (mut server, _) = listener.accept().unwrap();
+    p.handle_connection(&mut server).unwrap();
+    drop(server);
+    let resp = client.join().unwrap();
+    assert_eq!(resp.matches("HTTP/1.1 200 ").count(), 2, "{resp}");
+    assert!(!resp.contains("request body too large"), "{resp}");
+}
+
+#[test]
 fn test_header_line_without_colon_is_400() {
     for bad in ["BrokenHeader", "X-Test\tvalue"] {
         let p = proxy_with(true, false, 100, "unused");
