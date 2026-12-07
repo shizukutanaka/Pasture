@@ -1258,12 +1258,51 @@ pub fn parse_http_response(raw: &str) -> Result<(u16, String), BackendError> {
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| BackendError::Protocol("bad status line".into()))?;
+    let mut content_lengths = Vec::new();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(BackendError::Protocol(
+                    "malformed cloud response Content-Length".into(),
+                ));
+            }
+            content_lengths.push(part.parse::<usize>().map_err(|_| {
+                BackendError::Protocol("malformed cloud response Content-Length".into())
+            })?);
+        }
+    }
+    let content_length = content_lengths.first().copied();
+    if content_lengths.iter().any(|n| Some(*n) != content_length) {
+        return Err(BackendError::Protocol(
+            "conflicting cloud response Content-Length headers".into(),
+        ));
+    }
     let chunked = head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
     let body = if chunked {
+        if content_length.is_some() {
+            return Err(BackendError::Protocol(
+                "cloud response uses both Transfer-Encoding and Content-Length".into(),
+            ));
+        }
         dechunk(body)?
     } else {
+        if let Some(declared) = content_length {
+            if body.len() != declared {
+                return Err(BackendError::Protocol(format!(
+                    "cloud response Content-Length mismatch: declared {declared} bytes, got {}",
+                    body.len()
+                )));
+            }
+        }
         body.to_string()
     };
     Ok((status, body))
@@ -2349,6 +2388,42 @@ data: {\"type\":\"message_stop\"}\n\n";
         let (status, body) = parse_http_response(raw).unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn test_parse_http_response_content_length_mismatch_is_protocol_error() {
+        for declared in [12, 10] {
+            let raw =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n{{\"ok\":true}}");
+            match parse_http_response(&raw) {
+                Err(BackendError::Protocol(m)) => {
+                    assert!(m.contains("Content-Length mismatch"), "{m}")
+                }
+                other => panic!("expected Content-Length protocol error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_http_response_close_delimited_without_length_still_succeeds() {
+        let raw = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        let (status, body) = parse_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn test_parse_http_response_indeterminate_length_framing_is_protocol_error() {
+        for raw in [
+            "HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{\"ok\":true}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 12\r\n\r\n{\"ok\":true}",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+        ] {
+            match parse_http_response(raw) {
+                Err(BackendError::Protocol(_)) => {}
+                other => panic!("expected framing protocol error, got {other:?}"),
+            }
+        }
     }
 
     #[test]
