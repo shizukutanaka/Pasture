@@ -1,6 +1,6 @@
 # Pasture — Specification (SPEC.md)
 
-Version: tracks `Cargo.toml` (**0.28.0**, current through ADR-288). Status:
+Version: tracks `Cargo.toml` (**0.28.0**, current through ADR-289). Status:
 normative for the HTTP API and routing engine; descriptive for the CLI. Keywords
 **MUST**, **SHOULD**, **MAY** per RFC 2119.
 
@@ -318,6 +318,7 @@ All error responses MUST use the OpenAI envelope:
 | request body exceeds the size cap (§7) | `413` | `invalid_request_error` |
 | request header block exceeds 1 MiB or 1000 fields (§7) | `431` | `invalid_request_error` |
 | rate limit exceeded when a limit is set (§7) | `429` | `rate_limit_error` |
+| transfer coding layered ahead of final `chunked` is unsupported (§7) | `501` | `invalid_request_error` |
 | unknown route/path or method | `404` | `invalid_request_error` |
 | no backend available / sensitive-but-no-local / forced-route-unavailable | `503` | `routing_error` |
 | backend (local/cloud) failure with no fallback | `502` | `upstream_error` |
@@ -462,6 +463,14 @@ false negative = data leak (unacceptable).
   past it, MUST yield `413` (not unbounded reads) — DoS hardening (IMP-21). A header
   block over 1 MiB or over 1000 fields MUST yield `431 Request Header Fields Too Large`
   (RFC 6585 §5) rather than a silent close (ADR-278).
+- **Request body framing (ADR-289).** The proxy MUST implement the mandatory
+  `Transfer-Encoding: chunked` framing (RFC 9112 §6.1/§7.1), including chunk
+  extensions and trailer fields for framing purposes (their metadata is discarded),
+  and the decoded content is what `MAX_BODY_BYTES` caps. `Transfer-Encoding` combined
+  with any `Content-Length`, a final coding other than `chunked`, duplicated
+  `chunked`, or malformed/truncated chunk framing MUST yield `400`; a coding layered
+  ahead of final `chunked` (for example `gzip, chunked`) MUST yield `501` rather than
+  being passed through undecoded.
 - The JSON parser MUST bound recursion depth (128) (ADR-026).
 - **Connection timeout (IMP-timeout).** Each connection SHOULD have a read/write
   timeout (`PASTURE_REQUEST_TIMEOUT`, default 30s; 0 disables) so a slow/dead client

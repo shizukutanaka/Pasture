@@ -786,6 +786,87 @@ fn test_identical_duplicate_content_lengths_remain_legal() {
 }
 
 #[test]
+fn test_chunked_post_body_is_decoded_and_served() {
+    // RFC 9112 §6.1: every HTTP/1.1 recipient must be able to parse chunked
+    // framing. The chunk wrapper is transport framing, not part of the JSON.
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let split = 7;
+    let (first, rest) = body.split_at(split);
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x};ignored=extension\r\n{}\r\n0\r\nX-Trailer: ignored\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            first.len(),
+            first,
+            rest.len(),
+            rest
+        ),
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert!(resp.contains("\"x_pasture_route\":\"local\""), "{resp}");
+    assert_eq!(resp.matches("HTTP/1.1 200 ").count(), 2, "{resp}");
+}
+
+#[test]
+fn test_chunked_zero_body_does_not_desynchronise_pipelined_request() {
+    // The zero chunk, its terminating CRLF and any trailers belong to this
+    // request. Treating the POST/GET as bodyless leaves those bytes in the
+    // connection buffer, where they are parsed as the next request line and the
+    // real pipelined request is never reached.
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    );
+    assert_eq!(resp.matches("HTTP/1.1 200 ").count(), 2, "{resp}");
+    assert!(!resp.contains("HTTP/1.1 404 "), "{resp}");
+}
+
+#[test]
+fn test_transfer_encoding_with_content_length_is_400() {
+    // RFC 9112 §6.3: a sender must not send both framing headers. Even a
+    // zero Content-Length is ambiguous here because chunked framing, not the
+    // numeric length, delimits the body.
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n"
+            .to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+}
+
+#[test]
+fn test_unknown_transfer_coding_before_chunked_is_501() {
+    // RFC 9112 §6.1: an unsupported coding ahead of final chunked cannot be
+    // decoded by removing chunk framing alone. Say so rather than guessing.
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+            .to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 501 "), "{resp}");
+}
+
+#[test]
+fn test_truncated_chunked_body_is_400() {
+    let p = proxy_with(true, false, 100, "unused");
+    let resp = roundtrip_raw(
+        p,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\na\r\n{}"
+            .to_string(),
+    );
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+    assert!(
+        resp.contains("request body ended before chunked encoding completed"),
+        "{resp}"
+    );
+}
+
+#[test]
 fn test_408_before_headers_still_gets_a_trace_id_and_log_line() {
     // Headers never terminate, so nothing about the request is known. The
     // response must still carry a minted X-Request-ID and the Server header,
