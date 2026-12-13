@@ -1471,21 +1471,19 @@ fn run_models(_config: &Config) -> i32 {
 /// that needs it.
 fn run_improvements(path: Option<&str>, review: bool) -> i32 {
     let path = path.unwrap_or("IMPROVEMENTS.jsonl");
-    let items = match crate::improve::read_ledger(path) {
-        Ok(items) => items,
+    let (s, needs) = match crate::improve::summarize_ledger_log(path) {
+        Ok(parts) => parts,
         Err(e) => {
             eprintln!("cannot read improvement ledger {path}: {e}");
             return 1;
         }
     };
-    if items.is_empty() {
+    if s.total == 0 {
         println!("no improvement ledger at {path} (run from the repo root)");
         return 0;
     }
-    let s = crate::improve::summarize(&items);
 
     if review {
-        let (_, needs) = crate::improve::partition_for_review(&items);
         println!(
             "Self-improvement review gate: {} ({} records)",
             path, s.total
@@ -1528,20 +1526,32 @@ fn run_improvements(path: Option<&str>, review: bool) -> i32 {
         s.auto_approved, s.needs_review
     );
     println!();
-    for it in &items {
-        println!(
-            "[{}] {} — {} (risk: {})",
-            it.status.as_str(),
-            it.id,
-            it.title,
-            it.inferred_risk().as_str()
-        );
-        println!("    change: {}", it.change);
-        println!("    reason: {}", it.reason);
-        println!("    effect: {}", it.effect);
-        if !it.grounding.is_empty() {
-            println!("    grounding: {}", it.grounding);
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("cannot read improvement ledger {path}: {e}");
+            return 1;
         }
+    };
+    if let Err(e) =
+        crate::improve::for_each_ledger_entry(std::io::BufReader::new(file), &mut |it| {
+            println!(
+                "[{}] {} — {} (risk: {})",
+                it.status.as_str(),
+                it.id,
+                it.title,
+                it.inferred_risk().as_str()
+            );
+            println!("    change: {}", it.change);
+            println!("    reason: {}", it.reason);
+            println!("    effect: {}", it.effect);
+            if !it.grounding.is_empty() {
+                println!("    grounding: {}", it.grounding);
+            }
+        })
+    {
+        eprintln!("cannot read improvement ledger {path}: {e}");
+        return 1;
     }
     0
 }
