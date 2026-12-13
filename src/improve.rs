@@ -288,6 +288,83 @@ pub fn read_ledger(path: &str) -> std::io::Result<Vec<Improvement>> {
     Ok(parse_ledger(&content))
 }
 
+/// Stream ledger entries line by line, folding them into `summary` and copying
+/// only the entries the approval gate marks `NeedsReview` into `needs_review`.
+///
+/// This is the shared streaming implementation behind the aggregate-only ledger
+/// readers. Its error semantics deliberately match `read_ledger`: invalid UTF-8
+/// in any line and any other I/O error propagate as `Err`, and blank lines,
+/// comments, malformed JSON, and unknown statuses are silently dropped. The
+/// resulting summary and review queue are identical to deriving them with
+/// `summarize` and `partition_for_review` from `read_ledger`; only the
+/// peak-memory shape differs.
+pub fn fold_ledger<R: std::io::BufRead>(
+    reader: R,
+    summary: &mut LedgerSummary,
+    needs_review: &mut Vec<Improvement>,
+) -> std::io::Result<()> {
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(it) = parse_line(&line) {
+            summary.total += 1;
+            match it.status {
+                Status::Shipped => summary.shipped += 1,
+                Status::Deferred => summary.deferred += 1,
+                Status::Retired => summary.retired += 1,
+            }
+            match it.approval() {
+                Approval::Auto => summary.auto_approved += 1,
+                Approval::NeedsReview(_) => {
+                    summary.needs_review += 1;
+                    needs_review.push(it);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Aggregate an improvement ledger directly from its lines, without
+/// materialising every entry. The result is identical to deriving the summary
+/// and review queue from `read_ledger(path)?` for every input; only the
+/// peak-memory shape differs. A missing file yields an empty summary and review
+/// queue, matching `read_ledger`.
+pub fn summarize_ledger_log(path: &str) -> std::io::Result<(LedgerSummary, Vec<Improvement>)> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((LedgerSummary::default(), Vec::new()))
+        }
+        Err(e) => return Err(e),
+    };
+    let mut summary = LedgerSummary::default();
+    let mut needs_review = Vec::new();
+    fold_ledger(
+        std::io::BufReader::new(file),
+        &mut summary,
+        &mut needs_review,
+    )?;
+    Ok((summary, needs_review))
+}
+
+/// Stream a ledger line by line, passing each parseable entry to `f` without
+/// retaining it. Entries are visited in exactly the same order and with exactly
+/// the same broken-line, blank-line, and comment-line drops as `read_ledger`;
+/// invalid UTF-8 in any line and any other I/O error propagate as `Err`. Only
+/// the peak-memory shape differs from materialising the ledger first.
+pub fn for_each_ledger_entry<R: std::io::BufRead>(
+    reader: R,
+    f: &mut dyn FnMut(&Improvement),
+) -> std::io::Result<()> {
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(it) = parse_line(&line) {
+            f(&it);
+        }
+    }
+    Ok(())
+}
+
 /// Aggregate counts over the ledger by lifecycle status and approval gate.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LedgerSummary {
@@ -486,6 +563,102 @@ mod tests {
         assert_eq!(s.auto_approved, 1);
         assert_eq!(s.needs_review, 1);
         assert!((s.auto_approval_rate() - 0.5).abs() < 1e-9);
+    }
+
+    fn temp_ledger_path(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(
+            "{}/pasture_improve_{}_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            tag,
+            std::process::id(),
+            nanos,
+        )
+    }
+
+    fn write_test_ledger(tag: &str, body: &str) -> String {
+        let path = temp_ledger_path(tag);
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_summarize_ledger_log_matches_materialized_path() {
+        // The streaming fold must match read_ledger + summarize exactly,
+        // including broken-line, blank-line, and comment-line drops, and the
+        // review vec must match partition_for_review in entry order.
+        let auto = r#"{"id":"a","title":"add field","change":"add api field","reason":"client parity","effect":"2 tests","status":"shipped","grounding":"ADR-a"}"#;
+        let review = r#"{"id":"b","title":"auth gate","change":"add auth token","reason":"security","effect":"5 tests","status":"shipped","grounding":"ADR-b"}"#;
+        let deferred = r#"{"id":"c","title":"future thing","change":"plan something neutral","reason":"someday","effect":"not yet implemented","status":"deferred"}"#;
+        let body = format!(
+            "{auto}\nnot json\n\n# comment\n{review}\n{{\"status\":\"bogus\"}}\n{deferred}\n"
+        );
+        let path = write_test_ledger("stream_matches", &body);
+
+        let items = read_ledger(&path).unwrap();
+        let (summary, needs_review) = summarize_ledger_log(&path).unwrap();
+        assert_eq!(summary, summarize(&items));
+        let expected_review: Vec<Improvement> = partition_for_review(&items)
+            .1
+            .iter()
+            .map(|it| (*it).clone())
+            .collect();
+        assert_eq!(needs_review, expected_review);
+        assert_eq!(
+            needs_review
+                .iter()
+                .map(|it| it.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c"]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_summarize_ledger_log_missing_file_is_empty() {
+        let path = temp_ledger_path("missing");
+        let _ = std::fs::remove_file(&path);
+        let (summary, needs_review) = summarize_ledger_log(&path).unwrap();
+        assert_eq!(summary, LedgerSummary::default());
+        assert!(needs_review.is_empty());
+    }
+
+    #[test]
+    fn test_summarize_ledger_log_rejects_invalid_utf8() {
+        // The streaming ledger read preserves read_to_string's contract: any
+        // non-UTF-8 bytes make the whole read an error rather than a skipped line.
+        let path = temp_ledger_path("invalid_utf8");
+        let _ = std::fs::remove_file(&path);
+        let mut bytes =
+            br#"{"id":"a","title":"t","change":"c","reason":"r","effect":"e","status":"shipped"}"#
+                .to_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(summarize_ledger_log(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_for_each_ledger_entry_matches_read_ledger_order_and_count() {
+        let first = r#"{"id":"a","title":"add field","change":"add api field","reason":"client parity","effect":"2 tests","status":"shipped","grounding":"ADR-a"}"#;
+        let second = r#"{"id":"b","title":"auth gate","change":"add auth token","reason":"security","effect":"5 tests","status":"shipped","grounding":"ADR-b"}"#;
+        let body = format!("{first}\nbroken\n{second}\n\n# comment\n");
+        let path = write_test_ledger("for_each", &body);
+        let expected = read_ledger(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut seen = Vec::new();
+        for_each_ledger_entry(std::io::BufReader::new(file), &mut |it| {
+            seen.push(it.clone())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), expected.len());
+        assert_eq!(seen, expected);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The Verifier applied to the asset itself: the bundled ledger MUST parse
