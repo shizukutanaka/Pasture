@@ -2601,9 +2601,8 @@ impl Proxy {
     /// IMP-37, so a day's "saved" figure is exactly what those local tokens would
     /// have cost on the configured cloud backend (0 when no price is set).
     pub fn handle_history(&self) -> Result<String, ProxyError> {
-        let records = crate::cost::read_log(&self.cost_log_path)
+        let days = crate::cost::daily_summaries_log(&self.cost_log_path, HISTORY_MAX_DAYS)
             .map_err(|e| ProxyError::Backend(e.to_string()))?;
-        let days = crate::cost::daily_summaries(&records, HISTORY_MAX_DAYS);
         let round4 = |x: f64| (x * 10_000.0).round() / 10_000.0;
         let safe = |x: f64| if x.is_finite() { x } else { 0.0 };
         let rows: Vec<String> = days
