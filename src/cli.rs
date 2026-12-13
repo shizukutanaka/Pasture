@@ -1575,10 +1575,9 @@ fn run_calibrate(config: &Config, rest: &[String]) -> i32 {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.2)
         .clamp(0.0, 1.0);
-    match crate::cost::read_log(&config.cost_log_path) {
-        Ok(records) => {
+    match crate::cost::calibrate_columns_log(&config.cost_log_path) {
+        Ok((tokens, lps)) => {
             if logprob_mode {
-                let lps: Vec<f64> = records.iter().filter_map(|r| r.logprob).collect();
                 if lps.is_empty() {
                     println!("{}", t(lang, "calibrate.logprob.empty"));
                     return 0;
@@ -1622,7 +1621,6 @@ fn run_calibrate(config: &Config, rest: &[String]) -> i32 {
                 );
                 return 0;
             }
-            let tokens: Vec<u64> = records.iter().map(|r| r.prompt_tokens).collect();
             if tokens.is_empty() {
                 println!(
                     "{}",
@@ -1678,8 +1676,8 @@ fn run_calibrate(config: &Config, rest: &[String]) -> i32 {
 /// same per-target math (`calibrate::sweep_*`) the `--target` path uses.
 fn run_calibrate_sweep(config: &Config, lang: crate::i18n::Lang, logprob_mode: bool) -> i32 {
     use crate::i18n::{t, tf};
-    let records = match crate::cost::read_log(&config.cost_log_path) {
-        Ok(r) => r,
+    let (tokens, lps) = match crate::cost::calibrate_columns_log(&config.cost_log_path) {
+        Ok(columns) => columns,
         Err(e) => {
             eprintln!("cannot read cost log: {e}");
             return 1;
@@ -1687,7 +1685,6 @@ fn run_calibrate_sweep(config: &Config, lang: crate::i18n::Lang, logprob_mode: b
     };
     let targets = crate::calibrate::DEFAULT_SWEEP_TARGETS;
     if logprob_mode {
-        let lps: Vec<f64> = records.iter().filter_map(|r| r.logprob).collect();
         if lps.is_empty() {
             println!("{}", t(lang, "calibrate.logprob.empty"));
             return 0;
@@ -1725,7 +1722,6 @@ fn run_calibrate_sweep(config: &Config, lang: crate::i18n::Lang, logprob_mode: b
         }
         return 0;
     }
-    let tokens: Vec<u64> = records.iter().map(|r| r.prompt_tokens).collect();
     if tokens.is_empty() {
         println!(
             "{}",

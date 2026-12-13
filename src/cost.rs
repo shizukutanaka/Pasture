@@ -302,6 +302,21 @@ pub(crate) fn summarize_log_with_logprobs(
     Ok((summary, logprob_stats_from_values(values)))
 }
 
+/// Read only the two columns calibration consumes — every record's prompt-token
+/// count and every present logprob value — without materialising every record.
+/// The result is identical to deriving those columns from `read_log(path)?` for
+/// every input; only the peak-memory shape differs. Logprob values are collected
+/// exactly as present (`Some` values are not filtered), matching calibration's
+/// long-standing input semantics.
+pub fn calibrate_columns_log(path: &str) -> std::io::Result<(Vec<u64>, Vec<f64>)> {
+    fold_log(path, (Vec::new(), Vec::new()), |(tokens, logprobs), r| {
+        tokens.push(r.prompt_tokens);
+        if let Some(v) = r.logprob {
+            logprobs.push(v);
+        }
+    })
+}
+
 /// Aggregate view of a cost log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CostSummary {
@@ -895,6 +910,57 @@ mod tests {
         assert_eq!(summary, summarize(&records));
         assert_eq!(stats, logprob_summary(&records));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_calibrate_columns_log_matches_read_log_columns() {
+        // Calibration consumes only the prompt-token and logprob columns. The
+        // streaming reader must return exactly the columns the materializing
+        // path derives, including broken-line drops and records with no logprob.
+        let path = format!(
+            "{}/pasture_cost_calibrate_columns_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let rows = [
+            CostRecord::new("local", "m", 10, 5, 0.0).with_logprob(Some(-0.2)),
+            CostRecord::new("cloud", "m", 20, 8, 0.01),
+            CostRecord::new("local", "m", 30, 6, 0.0).with_logprob(Some(-0.4)),
+        ];
+        std::fs::write(
+            &path,
+            format!(
+                "{}\nnot json\n{}\n{{\"route\":123}}\n{}\n\n",
+                rows[0].to_jsonl(),
+                rows[1].to_jsonl(),
+                rows[2].to_jsonl(),
+            ),
+        )
+        .unwrap();
+        let records = read_log(&path).unwrap();
+        let expected = (
+            records.iter().map(|r| r.prompt_tokens).collect::<Vec<_>>(),
+            records.iter().filter_map(|r| r.logprob).collect::<Vec<_>>(),
+        );
+        assert_eq!(calibrate_columns_log(&path).unwrap(), expected);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_calibrate_columns_log_missing_file_is_empty() {
+        let path = format!(
+            "{}/pasture_cost_calibrate_columns_missing_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            calibrate_columns_log(&path).unwrap(),
+            (Vec::new(), Vec::new())
+        );
     }
 
     #[test]
