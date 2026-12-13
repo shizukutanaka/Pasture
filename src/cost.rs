@@ -2,6 +2,7 @@
 //! (§9.1). No PII is recorded (I5): only route, model, token counts, cost.
 
 use crate::json::escape_string;
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -170,37 +171,47 @@ pub struct DailySummary {
 /// as `cache`. Non-finite costs from a corrupt line are skipped so one bad
 /// record cannot poison a day's total.
 pub fn daily_summaries(records: &[LoggedRecord], max_days: usize) -> Vec<DailySummary> {
-    use std::collections::BTreeMap;
     let mut by_day: BTreeMap<u64, DailySummary> = BTreeMap::new();
     for r in records {
-        let day = r.ts_secs / 86400 * 86400;
-        let d = by_day.entry(day).or_insert_with(|| DailySummary {
-            day_start_secs: day,
-            local: 0,
-            cloud: 0,
-            cache: 0,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cloud_cost_usd: 0.0,
-            local_prompt_tokens: 0,
-            local_completion_tokens: 0,
-        });
-        match r.route.as_str() {
-            "local" => {
-                d.local += 1;
-                d.local_prompt_tokens += r.prompt_tokens;
-                d.local_completion_tokens += r.completion_tokens;
-            }
-            "cloud" => d.cloud += 1,
-            "cache" | "semantic_cache" => d.cache += 1,
-            _ => {}
-        }
-        d.prompt_tokens += r.prompt_tokens;
-        d.completion_tokens += r.completion_tokens;
-        if r.cost_usd.is_finite() {
-            d.cloud_cost_usd += r.cost_usd;
-        }
+        fold_daily_record(&mut by_day, r);
     }
+    finish_daily_summaries(by_day, max_days)
+}
+
+fn fold_daily_record(by_day: &mut BTreeMap<u64, DailySummary>, r: &LoggedRecord) {
+    let day = r.ts_secs / 86400 * 86400;
+    let d = by_day.entry(day).or_insert_with(|| DailySummary {
+        day_start_secs: day,
+        local: 0,
+        cloud: 0,
+        cache: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cloud_cost_usd: 0.0,
+        local_prompt_tokens: 0,
+        local_completion_tokens: 0,
+    });
+    match r.route.as_str() {
+        "local" => {
+            d.local += 1;
+            d.local_prompt_tokens += r.prompt_tokens;
+            d.local_completion_tokens += r.completion_tokens;
+        }
+        "cloud" => d.cloud += 1,
+        "cache" | "semantic_cache" => d.cache += 1,
+        _ => {}
+    }
+    d.prompt_tokens += r.prompt_tokens;
+    d.completion_tokens += r.completion_tokens;
+    if r.cost_usd.is_finite() {
+        d.cloud_cost_usd += r.cost_usd;
+    }
+}
+
+fn finish_daily_summaries(
+    by_day: BTreeMap<u64, DailySummary>,
+    max_days: usize,
+) -> Vec<DailySummary> {
     // BTreeMap already yields ascending order; keep the most recent `max_days`.
     let mut days: Vec<DailySummary> = by_day.into_values().collect();
     if max_days > 0 && days.len() > max_days {
@@ -254,6 +265,18 @@ fn fold_log<T>(
         }
     }
     Ok(acc)
+}
+
+/// Aggregate a cost log directly into per-UTC-day summaries, without
+/// materialising every record. The result is identical to
+/// `daily_summaries(&read_log(path)?, max_days)` for every input, including
+/// missing-file, invalid-UTF-8, broken-line, ordering, and truncation behaviour;
+/// only the peak-memory shape differs.
+pub fn daily_summaries_log(path: &str, max_days: usize) -> std::io::Result<Vec<DailySummary>> {
+    let by_day: BTreeMap<u64, DailySummary> = fold_log(path, BTreeMap::new(), |by_day, r| {
+        fold_daily_record(by_day, &r);
+    })?;
+    Ok(finish_daily_summaries(by_day, max_days))
 }
 
 /// Aggregate a cost log directly from its lines, without materialising every
@@ -708,6 +731,88 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         assert!(summarize_log(&path).is_err());
         assert!(summarize_log_with_logprobs(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_daily_summaries_log_matches_materialized_path_with_broken_lines() {
+        // ADR-298: per-day streaming aggregation must match the materializing
+        // read path exactly, including broken-line drops and max_days truncation.
+        const DAY: u64 = 86_400;
+        let path = format!(
+            "{}/pasture_cost_daily_stream_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let rec = |ts_secs: u64,
+                   route: &'static str,
+                   prompt_tokens: u64,
+                   completion_tokens: u64,
+                   cost_usd: f64| CostRecord {
+            ts_secs,
+            route,
+            model: "m".to_string(),
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+            logprob: None,
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\nnot json\n{}\n{{\"route\":123}}\n{}\n\n{}\n",
+                rec(DAY * 103, "local", 7, 3, 0.0).to_jsonl(),
+                rec(DAY * 100, "local", 100, 50, 0.0).to_jsonl(),
+                rec(DAY * 101, "cloud", 20, 10, 0.02).to_jsonl(),
+                rec(DAY * 102, "semantic_cache", 5, 5, 0.0).to_jsonl(),
+            ),
+        )
+        .unwrap();
+        let records = read_log(&path).unwrap();
+        for max_days in [0, 2, 30] {
+            assert_eq!(
+                daily_summaries_log(&path, max_days).unwrap(),
+                daily_summaries(&records, max_days),
+                "max_days={max_days}"
+            );
+        }
+        let truncated = daily_summaries_log(&path, 2).unwrap();
+        assert_eq!(truncated.len(), 2);
+        assert_eq!(truncated[0].day_start_secs, DAY * 102);
+        assert_eq!(truncated[1].day_start_secs, DAY * 103);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_daily_summaries_log_missing_file_is_empty() {
+        let path = format!(
+            "{}/pasture_cost_daily_missing_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(daily_summaries_log(&path, 30).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_daily_summaries_log_rejects_invalid_utf8() {
+        let path = format!(
+            "{}/pasture_cost_daily_utf8_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let mut bytes = CostRecord::new("local", "m", 1, 1, 0.0)
+            .to_jsonl()
+            .into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(daily_summaries_log(&path, 30).is_err());
         let _ = std::fs::remove_file(&path);
     }
 
