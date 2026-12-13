@@ -1,7 +1,7 @@
 # Pasture 機能地図（FEATURE-MAP）
 
 この文書は、曖昧なバグ報告を受けたエージェントが自力で該当機能へ辿り、再現できるようにするための地図である。
-記載は現行コード（開始 HEAD `3dc4792fdd7b0a7d7c97f4e40958abea627be804`）の実測に基づく。README の宣伝文句ではなく、`src/` のコマンド分岐・HTTP ディスパッチ・設定パーサ・ダッシュボード HTML から起こしている。コードに存在しない機能は載せていない。
+記載は現行コード（測定基準 HEAD `01f2583e0bcb285cc561776229ef899e86c87ea7`）の実測に基づく。README の宣伝文句ではなく、`src/` のコマンド分岐・HTTP ディスパッチ・設定パーサ・ダッシュボード HTML から起こしている。コードに存在しない機能は載せていない。
 
 **現行の約束（地図の前提）**
 - Pasture は単一バイナリの OpenAI 互換ルーティングプロキシ。既定ビルドは std-only / 依存ゼロで、cloud/TLS は Cargo feature `cloud` を付けた時だけ有効（`Cargo.toml`）。
@@ -18,7 +18,23 @@
 
 ---
 
-## 1. CLI 機能
+## 1. 核の流れ（最初の成功まで）
+
+ここでは「最初の成功」を二つに分ける。**routing 成功**は backend を呼ばず `pasture route` が decision を返すこと、**proxy 成功**は `POST /v1/chat/completions` が HTTP 200 と assistant content を返すこと。操作数は、利用者が打つコマンド 1 つ、またはアプリ内の 1 設定/1送信を 1 と数える。待ち時間、自動ダウンロード、別ターミナルを開く操作、テスト fixture 作成は数えていない。
+
+| 起点と成功 | 数える手順 | 操作数 | 値の種類と観測結果 |
+|---|---|---:|---|
+| binary はある。backend 無しで routing decision を得る | `pasture route 'hello' --json` | 1 | **実測**（2026-12-14、Linux x86_64、release build v0.28.0、実コマンドは `./target/release/pasture route 'hello' --json`）。`route:"local"`、この環境の hardware-derived threshold は 300、estimated input 2 / predicted output 16 / total 18。backend 不参加 |
+| local runtime は既に動いている。最初の proxied completion を得る | 1. `pasture serve` 2. `POST /v1/chat/completions` | 2 | **実測**。fake Ollama を local runtime 代役にし、`PASTURE_OLLAMA_PORT=19434 PASTURE_COST_LOG=/tmp/pasture-featuremap-cost.jsonl ./target/release/pasture serve --addr 127.0.0.1:18645` の後 curl した。HTTP 200、`x_pasture_route:"local"`、content `fake local answer`、usage 3+4 tokens。fake runtime 起動コマンドまで含めた検証 harness 全体では 3 コマンドだったが、fixture は利用者操作に数えない |
+| binary はあるが local engine/model は無い。最初の proxied completion を得る | 1. `pasture up` 2. `POST /v1/chat/completions`（またはアプリから最初の送信） | 2 | **設計上の最小値・実機未検証**。`run_up` は `resolve_ollama_binary`、無ければ `ensure_ollama_binary`、engine 起動、missing model の `ollama pull`、最後に `run_serve` を行う。大きな engine/model download を伴う実機計測はしていない |
+| binary も無い。最初の proxied completion を得る | 1. release binary を入手・展開 2. `pasture up` 3. 最初の request | 3 | **設計上の最小値・未検証**。OS 別の入手操作が 1 操作と数えられる場合の値。インストールスクリプト利用時の操作数は未確認 |
+| binary はあり、アプリ連携まで含めたい | 1. `pasture up` 2. アプリの base_url を `http://127.0.0.1:8645/v1` に設定 3. アプリで送信 | 3 | **設計上の値・未検証**。アプリごとの UI 操作数は数えられないため、base_url 設定を 1 操作とした最小値。`pasture connect <app>` は手順表示だけで自動設定はしない |
+
+`pasture up` がブロッキングな proxy 本体なので、request は別ターミナルまたは既存アプリから送る。cloud key が無くても simple prompt は local で成功し得るが、local runtime そのものは必要である（Pasture は model runner ではない）。
+
+---
+
+## 2. CLI 機能
 
 CLI コマンドの一覧は `src/cli.rs` の `USAGE` と `run(args)` の `match command` が一次情報。強制ルートフラグは `parse_route_flag`、オプション値は `option_value`、位置引数は `positional` で読む。
 
@@ -36,18 +52,18 @@ CLI コマンドの一覧は `src/cli.rs` の `USAGE` と `run(args)` の `match
 | 単発チャット | `pasture chat "<text>" [--local]`（`--cloud` も可） | `run_chat`、`chat_request`、`make_local_backend`、`make_cloud_backend` | router 経由で 1 回送る。通常の local path は terminal へ streaming 出力。cascade 条件を満たすと local scored completion の後に cloud escalation があり得る（その経路は最終回答を表示） |
 | proxy 起動 | `pasture serve [--addr host:port]` | `run_serve`、`Proxy::serve` | HTTP プロキシを起動。起動時に cache/auth/local-only 等の有効状態を stderr に出す |
 | routing eval | `pasture eval [--external file.jsonl] [--json]` | `run_eval`、`eval::run_eval`、`holdout_cases`、`cascade_holdout_cases` | built-in regression / held-out / cascade classifier を採点し、floor 未達や sensitive escalation で非ゼロ終了 |
-| コスト集計 | `pasture stats [--json]` | `run_stats`、`cost::read_log`、`summarize` | `PASTURE_COST_LOG` の JSONL を集計。`--json` は scripting 向け |
-| 改善台帳 | `pasture improvements [path] [--review]` | `run_improvements`、`improve::read_ledger`、`partition_for_review` | 既定では `IMPROVEMENTS.jsonl`。`--review` は machine gate を通らなかった項目だけ表示 |
+| コスト集計 | `pasture stats [--json]` | `run_stats`、`cost::summarize_log`、`summarize_log_with_logprobs` | `PASTURE_COST_LOG` の JSONL を集計。`--json` は scripting 向け |
+| 改善台帳 | `pasture improvements [path] [--review]` | `run_improvements`、`improve::summarize_ledger_log`、`for_each_ledger_entry` | 既定では `IMPROVEMENTS.jsonl`。`--review` は machine gate を通らなかった項目だけ表示 |
 | 実効設定表示 | `pasture config` | `run_config`、`Config::default().with_config_file().with_env()` | secret 本体は出さず、cloud API key は set/unset だけ表示 |
 | 自己更新 | `pasture update [--check]` | `run_update`、`update::run_update`、`perform_update` | release-build marker のある prebuilt binary だけ更新対象。`--check` は報告のみ |
-| 閾値キャリブレーション | `pasture calibrate [--target R] [--sweep] [--logprob]` | `run_calibrate`、`run_calibrate_sweep`、`calibrate_threshold`、`calibrate_logprob_threshold` | cost log から `PASTURE_THRESHOLD` / `PASTURE_CASCADE_LOGPROB` の推奨値を出す。変更はしない |
+| 閾値キャリブレーション | `pasture calibrate [--target R] [--sweep] [--logprob]` | `run_calibrate`、`run_calibrate_sweep`、`cost::calibrate_columns_log`、`calibrate_threshold`、`calibrate_logprob_threshold` | cost log から `PASTURE_THRESHOLD` / `PASTURE_CASCADE_LOGPROB` の推奨値を出す。変更はしない |
 | ラベル付き誤差率キャリブレーション | `pasture calibrate --error --labels f.jsonl [--target E]` / `pasture calibrate --auroc --labels f.jsonl` | `run_calibrate_error`、`run_calibrate_auroc`、`calibrate::ErrorCurve`、`signal_auroc` | `{logprob, correct}` ラベルから cascade 信号の品質/閾値を評価 |
 | ラベル作成 | `pasture label --prompts f [--out f]` | `run_label` | prompts にローカル回答させ、各回答の正誤を利用者に y/n/s/q で尋ね、`calibrate --error` 用のラベルファイルへ append する |
 | version/help | `pasture version` / `pasture help` / `--help` / `-h` | `VERSION`、`USAGE` | unknown command は usage を出して終了コード 2 |
 
 ---
 
-## 2. HTTP プロキシ機能
+## 3. HTTP プロキシ機能
 
 HTTP ディスパッチは `src/proxy.rs` の `Proxy::handle_connection`。パスの方法別許可は `route_allowed_methods`、既知パスに誤った method を送ると `405 Allow`、未知パスは `404`。`/v1/audio` と `/v1/images` は認識するが未実装で `501`。
 
@@ -66,20 +82,20 @@ HTTP ディスパッチは `src/proxy.rs` の `Proxy::handle_connection`。パ�
 | model retrieve | `GET /v1/models/{id}` | `build_model_response` | configured model だけ返し、なければ 404 |
 | deprecated engines alias | `GET /v1/engines` / `GET /v1/engines/{id}` | dispatch in `handle_connection` | `/v1/models` の alias |
 | stats JSON | `GET /v1/stats` | `handle_stats`、`build_stats_response` | total/local/cloud/cache、rates、tokens、spend、cache gauges、budget、PII category tally、backend health、injection tally、savings、gateway fee estimate |
-| history JSON | `GET /v1/history` | `handle_history`、`cost::daily_summaries` | cost log を UTC day ごとに最大 30 日分 rollup |
+| history JSON | `GET /v1/history` | `handle_history`、`cost::daily_summaries_log` | cost log を UTC day ごとに最大 30 日分 rollup |
 | Prometheus metrics | `GET /metrics` | `handle_metrics`、`build_metrics_response` | `pasture_*` series に加え、`gen_ai_client_token_usage_total` / `gen_ai_requests_total` alias も出す |
 | health | `GET /health` | dispatch in `handle_connection` | `{"status":"ok","version":"..."}`。auth/rate-limit 対象外 |
 | embedded dashboard | `GET /dashboard` または `GET /` | `dashboard::DASHBOARD_HTML` | static HTML shell。shell 自体は auth exempt だが、内部で叩く `/v1/stats` / `/v1/history` は通常の auth gate を通る |
 | CORS preflight | `OPTIONS <path>` | `cors_preflight`、`route_allowed_methods` | `PASTURE_CORS_ORIGINS` が無効なら 404。有効時は allow-list / `*` に応じ 204 |
 | HEAD | `HEAD <GET endpoint>` | `handle_connection` 内の HEAD→GET 分派 | GET と同じ header で body なし |
 
-### 2.1 HTTP 到達時の共通ゲート
+### 3.1 HTTP 到達時の共通ゲート
 
 再現時は endpoint 以前にここで弾かれていないかを先に見る。
 
 | ゲート | 識別子 | 実測上の挙動 |
 |---|---|---|
-| request read / size cap | `http::read_request`、`DEFAULT_MAX_BODY_BYTES`、`max_body_bytes` | body は既定 16 MiB。超過は 413。header block 過大は 431、read timeout は 408 |
+| request read / framing / size cap | `http::read_request`、`read_chunked_body`、`DEFAULT_MAX_BODY_BYTES`、`max_body_bytes` | body は既定 16 MiB。超過は 413。`Transfer-Encoding: chunked` は decode し、Content-Length との併用や malformed framing は 400、未対応 coding は 501。header block 過大は 431、read timeout は 408 |
 | Host/DNS rebinding guard | `host_validation_required`、`host_allowed`、`http::authority_host*` | loopback bind または `PASTURE_ALLOWED_HOSTS` 設定時に Host を検査。拒否は 403 |
 | auth | `check_gate`、`http::auth_ok`、`constant_time_eq` | `PASTURE_AUTH_TOKEN` 設定時、exempt でない endpoint（`/v1/*` だけでなく `/metrics` も含む）へ `Authorization: Bearer <token>` を要求。`/health` と dashboard shell は exempt |
 | rate limit | `ratelimit::RateLimiter`、`check_gate` | `PASTURE_RATE_LIMIT` requests/minute。超過は 429 + `Retry-After`。`/health` は exempt。`/v1/stats`・`/v1/history`・`/metrics` は rate-limit exempt だが auth は効く |
@@ -89,11 +105,11 @@ HTTP ディスパッチは `src/proxy.rs` の `Proxy::handle_connection`。パ�
 
 ---
 
-## 3. ルーティング・応答処理パイプライン
+## 4. ルーティング・応答処理パイプライン
 
 `POST /v1/chat/completions` の再現では、endpoint だけでなくこの順序を追う。中心は buffered が `Proxy::run_completion`、streaming が `Proxy::stream_chat_to_socket`。
 
-### 3.1 routing decision
+### 4.1 routing decision
 
 | 段階 | 識別子 | 実測上の挙動 |
 |---|---|---|
@@ -108,7 +124,7 @@ HTTP ディスパッチは `src/proxy.rs` の `Proxy::handle_connection`。パ�
 | known-hard difficulty signal | `difficulty::load_hard_prompts`、`similar_to_hard`、`Proxy::similar_to_hard` | `PASTURE_HARD_PROMPTS` の embedding centroid に近い plain prose を Local→Cloud へだけ動かす。local_only/privacy/cloud circuit では抑止 |
 | budget/spike guard | `check_budget_and_spike`、`apply_budget_guard` | Cloud 決定時だけ適用。daily token budget 超過、または spike（`PASTURE_SPIKE_FACTOR × cloud 平均` 超過）で guard が発火し、`PASTURE_BUDGET_ACTION` の `local-only`/`warn`/`block` に従う。local-only でも local が unavailable/circuit-open なら cloud で続行する |
 
-### 3.2 cache / serving strategy
+### 4.2 cache / serving strategy
 
 | 機能 | 識別子 | 実測上の挙動 |
 |---|---|---|
@@ -121,7 +137,7 @@ HTTP ディスパッチは `src/proxy.rs` の `Proxy::handle_connection`。パ�
 | buffered cloud retry/fallback/local fallback | `complete_with_retry`、`complete_cloud_with_fallback` | buffered path で transient failure は `PASTURE_CLOUD_RETRY` 回 exponential backoff。primary が駄目なら fallback cloud provider、それも駄目なら local へ。local が無ければ error |
 | direct local/cloud | `complete_direct` | routed backend へ送るだけ。local health/cloud health は `track_*_call` が記録 |
 
-### 3.3 privacy / output processing
+### 4.3 privacy / output processing
 
 | 機能 | 識別子 | 実測上の挙動 |
 |---|---|---|
@@ -136,18 +152,18 @@ HTTP ディスパッチは `src/proxy.rs` の `Proxy::handle_connection`。パ�
 
 ---
 
-## 4. provider / backend 連携
+## 5. provider / backend 連携
 
-### 4.1 local backends
+### 5.1 local backends
 
 | backend | 到達/設定 | 識別子 | 実測上の注意 |
 |---|---|---|---|
-| Ollama | `PASTURE_LOCAL_BACKEND=ollama`（既定）、`PASTURE_OLLAMA_HOST` / `PASTURE_OLLAMA_PORT` / `PASTURE_LOCAL_MODEL` | `backend::OllamaBackend` | `/api/chat` で completion、stream では NDJSON を読む。`/api/embed` で embeddings。token count は `prompt_eval_count`/`eval_count` を優先。Ollama 0.12.11 以上では logprobs を cascade confidence に使う |
+| Ollama | `PASTURE_LOCAL_BACKEND=ollama`（既定）、`PASTURE_OLLAMA_HOST` / `PASTURE_OLLAMA_PORT` / `PASTURE_LOCAL_MODEL` | `backend::OllamaBackend` | `/api/chat` で completion、stream では NDJSON を読む。`/api/embed` で embeddings。token count は `prompt_eval_count`/`eval_count` を優先。Ollama 0.12.11 以上では logprobs を cascade confidence に使う。upstream response framing は `parse_local_response_body`、stream の byte cap と終端検査は `read_streaming_response` |
 | OpenAI-compatible local server | `PASTURE_LOCAL_BACKEND=lmstudio` / `openai` / `openai-compat`、`PASTURE_LOCAL_OPENAI_URL` | `backend::OpenAiCompatBackend` | LM Studio・llama.cpp server・vLLM・LocalAI 等を想定。configured model id を必ず送る。chat path から embeddings path を導出 |
 | backend trait | 内部統一インターフェース | `backend::Backend`、`CompletionRequest`、`CompletionResponse`、`SamplingParams` | routing/proxy は provider 非依存。sampling、tools、tool_choice、response_format、message tool history を保持 |
 | runtime discovery | `pasture discover` | `discover::RuntimeProbe` | Ollama 11434、LM Studio 1234、Jan 1337、llama.cpp 8080、KoboldCPP 5001、GPT4All 4891、vLLM 8000、Open WebUI 3000 を probe。Open WebUI は backend ではなく frontend として案内 |
 
-### 4.2 cloud providers（`cloud` feature + BYOK）
+### 5.2 cloud providers（`cloud` feature + BYOK）
 
 | provider | 設定 | 識別子 | request/response 処理 |
 |---|---|---|---|
@@ -161,7 +177,7 @@ cloud 応答処理で特にバグ再現に必要な識別子は、`read_sse_body
 
 ---
 
-## 5. ダッシュボード
+## 6. ダッシュボード
 
 `GET /dashboard`（または `/`）で配られるのは `src/dashboard.html` を `include_str!` した `dashboard::DASHBOARD_HTML`。外部 asset なしの単一ページで、browser 内 JS が 5 秒ごとに `/v1/stats` と `/v1/history` を polling する。JS が更新する動的な表示文字列は `textContent` 経由で書き込む（`txt` helper）。
 
@@ -182,13 +198,13 @@ cloud 応答処理で特にバグ再現に必要な識別子は、`read_sse_body
 
 ---
 
-## 6. 設定項目
+## 7. 設定項目
 
 設定の読み順は built-in defaults → optional config file → environment variables。入口は `Config::default().with_config_file().with_env()`。config file は `PASTURE_CONFIG` があればそれ、なければ `~/.config/pasture/config`（Windows 系では `USERPROFILE` ベース）。missing/unreadable file はエラーにしない。形式は `key = value`、未知 key は無視。
 
 typo/数値不正は `config::env_warnings` が stderr に一度だけ警告する。認識される環境変数の全集合は `config::KNOWN_ENV` が一次情報。
 
-### 6.1 core / backend / provider
+### 7.1 core / backend / provider
 
 | 環境変数 | 既定 | 対応 field / 識別子 | config file key |
 |---|---|---|---|
@@ -212,7 +228,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | `PASTURE_COST_LOG` | `pasture-cost.jsonl` | `cost_log_path` | `cost_log_path` |
 | `PASTURE_LANG` | locale auto | `i18n::detect` | — |
 
-### 6.2 routing / model selection
+### 7.2 routing / model selection
 
 | 環境変数 | 既定 | 対応 field / 識別子 | config file key |
 |---|---|---|---|
@@ -230,7 +246,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | `PASTURE_SYSTEM_PROMPT` | 空 | `system_prompt` | `system_prompt` |
 | `PASTURE_INJECT_CONTEXT` | off | `inject_context` | `inject_context` |
 
-### 6.3 cascade / cache
+### 7.3 cascade / cache
 
 | 環境変数 | 既定 | 対応 field / 識別子 | config file key |
 |---|---|---|---|
@@ -243,7 +259,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | `PASTURE_SEMANTIC_MIN_LEXICAL` | `0.0` | `semantic_cache_min_lexical` | `semantic_cache_min_lexical` |
 | `PASTURE_CACHE_CONTROL` | off | `cache_control` | `cache_control` |
 
-### 6.4 security / limits / privacy
+### 7.4 security / limits / privacy
 
 | 環境変数 | 既定 | 対応 field / 識別子 | config file key |
 |---|---|---|---|
@@ -262,7 +278,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | `PASTURE_SPIKE_FACTOR` | `50` | `spike_factor` | `spike_factor` |
 | `PASTURE_HEALTH_COOLDOWN_SECS` | `30` | `health_cooldown_secs` | —（config file parser には無い） |
 
-### 6.5 logs / update / engine install
+### 7.5 logs / update / engine install
 
 | 環境変数 | 既定 | 対応 field / 識別子 | config file key |
 |---|---|---|---|
@@ -275,7 +291,47 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 
 ---
 
-## 7. 生成されるファイル・観測面
+## 8. 上限と定数
+
+「既定」は config/env で変更できる値、「固定」は現行 source に埋め込まれた値。設定可能な値についてコード側の別途上限が見えないものは、推測せず「コード上の別途上限なし」と明記する（`usize` 等の表現限界は製品上限として扱わない）。
+
+| 対象 | 実効値 | 既定/固定 | 識別子と超過時の挙動 |
+|---|---|---|---|
+| listen address | `127.0.0.1:8645` | 既定 | `Config::default`/`listen_addr`。`serve --addr` または `PASTURE_LISTEN_ADDR` |
+| worker / accept queue | workers = `available_parallelism` を 2..32 に clamp、queue = workers×4 | 固定式 | `Proxy::serve`。thread spawn は bounded、queue 満杯で accept loop は backpressure |
+| request body | 16 MiB（16,777,216 bytes） | 既定 | `DEFAULT_MAX_BODY_BYTES`/`PASTURE_MAX_BODY_BYTES`。超過は 413。コード上の別途上限なし |
+| request header block | 1 MiB（1,048,576 bytes）または 1000 fields | 固定 | `http::read_request`。超過は 431 |
+| chunked request の size/trailer line | 8192 bytes | 固定 | `read_chunk_line`。超過は malformed body として 400 |
+| keep-alive requests | 100 requests/connection | 固定 | `MAX_KEEPALIVE_REQUESTS`。到達後は connection を閉じる |
+| client request socket timeout | 30 sec。0 = timeout 無し | 既定 | `PASTURE_REQUEST_TIMEOUT`/`request_timeout_secs`。read timeout は 408 |
+| local backend timeout | 120 sec | 既定 | `PASTURE_LOCAL_TIMEOUT`/`local_timeout_secs` |
+| JSON nesting | 128 段 | 固定 | `json::MAX_DEPTH`。超過は parse error（request では 400 系） |
+| Idempotency-Key | header 値は先頭 255 chars、store は 1024 entries | 固定 | `http::read_request` の `.take(255)`、`idempotency::DEFAULT_CAPACITY`。memory-only/FIFO、成功応答のみ |
+| local backend buffered response | 64 MiB（67,108,864 bytes） | 固定 | `backend::MAX_LOCAL_RESPONSE_BYTES`。超過は protocol error |
+| local backend streaming response | headers 65,536 bytes、headers 込み total 64 MiB | 固定 | `backend::MAX_LOCAL_STREAM_RESPONSE_BYTES`、`read_streaming_response`。超過は protocol error。terminal `done` 無しの EOF も protocol error |
+| cloud buffered response | 64 MiB | 固定（`cloud` feature） | `cloud::MAX_CLOUD_RESPONSE_BYTES` |
+| cloud SSE stream | headers 65,536 bytes、body 64 MiB | 固定（`cloud` feature） | `cloud::MAX_SSE_RESPONSE_BYTES`、`read_sse_body` |
+| doctor probe response | 64 MiB | 固定 | `doctor::MAX_DOCTOR_RESPONSE_BYTES` |
+| self-update download | body 64 MiB + header allowance 64 KiB | 固定 | `update::MAX_DOWNLOAD_BYTES`、`HEADER_ALLOWANCE_BYTES` |
+| engine archive download | 4 GiB | 固定 | `bootstrap::MAX_ENGINE_DOWNLOAD_BYTES`。HTTP response header は 64 KiB で拒否 |
+| routing token threshold | capable GPU 2000、その他 GPU または RAM unknown/16GB以上 800、既知の小型 CPU-only 300 | hardware-derived 既定 | `RoutingEngine::for_hardware`。`PASTURE_THRESHOLD` で上書き |
+| output-token estimate | floor 16、ceiling 4096。client `max_tokens` があればさらに cap | 固定式 | `routing::estimate_output_tokens`/`DEFAULT_OUTPUT_CEIL` |
+| backend circuit breaker | 3 consecutive failures で Down、cooldown 既定 30 sec | failure 数は固定、cooldown は既定 | `BackendHealth::mark_unhealthy`/`should_attempt`、`PASTURE_HEALTH_COOLDOWN_SECS`。0 は breaker 無効 |
+| exact/semantic cache | capacity は両方とも既定 0（off）。TTL 既定 0（無期限） | 既定 | `PASTURE_CACHE`、`PASTURE_SEMANTIC_CACHE`、`PASTURE_CACHE_TTL`。コード上の別途上限なし。memory-only FIFO |
+| semantic cache score | cosine threshold 0.92、lexical second-gate 0.0（off） | 既定 | `PASTURE_SEMANTIC_THRESHOLD`、`PASTURE_SEMANTIC_MIN_LEXICAL` |
+| history rollup | response は最新 30 UTC days | 固定 | `proxy::HISTORY_MAX_DAYS`。集計自体は全日を fold してから truncate |
+| dashboard polling | 5000 ms | 固定 | `src/dashboard.html` の `POLL_MS` |
+| cost log / access / decision / OTel logs | record/byte cap や rotation 無し | 上限なし（設計） | `CostRecord::append_to` 等は append-only。集計 reader は line-by-line fold するが古い record を落とさない |
+| injection guard decode | total decode budget 256 KiB、1 run 64 KiB、depth 3、nodes 64 | 固定 | `guard::MAX_DECODE_BUDGET`、`MAX_DECODE_RUN`、`MAX_DECODE_DEPTH`、`MAX_DECODE_NODES` |
+| calibration sample warning | 30 samples 未満で unreliable 警告 | 固定 | `cli::MIN_CALIBRATE_SAMPLE`。警告だけで計算は行う |
+| calibration sweep targets | 0.05 / 0.10 / 0.20 / 0.30 / 0.50 | 固定 | `calibrate::DEFAULT_SWEEP_TARGETS` |
+| eval floor | held-out 0.66、cascade held-out 0.47 | 固定 | `eval::HOLDOUT_ACCURACY_FLOOR`、`CASCADE_HOLDOUT_FLOOR` |
+| Ollama logprob cascade対応 | 0.12.11 以上 | 固定 | `doctor::OLLAMA_LOGPROBS_MIN` |
+| gateway fee estimate | OpenRouter 5.5% / minimum $0.80、Cloudflare Unified Billing 5% | 固定（2026-11-18 観測の公表値） | `cost::OPENROUTER_CREDIT_FEE_RATE`、`OPENROUTER_CREDIT_FEE_MIN_USD`、`CLOUDFLARE_UNIFIED_BILLING_FEE_RATE`。実請求ではなく counterfactual estimate |
+
+---
+
+## 9. 生成されるファイル・観測面
 
 | 出力 | 到達方法 | 識別子 | 形式/注意 |
 |---|---|---|---|
@@ -288,7 +344,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 
 ---
 
-## 8. 主要内部モジュール対応表
+## 10. 主要内部モジュール対応表
 
 バグ報告が「どの機能か」分かった後、実装箇所へ行くための対応。
 
@@ -313,7 +369,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | health/circuit breaker | `src/health.rs` | `BackendHealth`、`HealthStatus`、`should_attempt`、`mark_*` |
 | rate limit | `src/ratelimit.rs` | `RateLimiter`、`allow`、`retry_after_secs`、`snapshot` |
 | idempotency | `src/idempotency.rs` | `IdempotencyStore`、`DEFAULT_CAPACITY` |
-| cost/accounting | `src/cost.rs` | `CostRecord`、`read_log`、`summarize`、`daily_summaries`、`gateway_fee_estimate` |
+| cost/accounting | `src/cost.rs` | `CostRecord`、`read_log`、`summarize_log`、`summarize_log_with_logprobs`、`calibrate_columns_log`、`daily_summaries_log`、`gateway_fee_estimate` |
 | calibration | `src/calibrate.rs` | `calibrate_threshold`、`sweep_*`、`ErrorCurve`、`signal_auroc` |
 | eval harness | `src/eval.rs` | `run_eval`、`default_cases`、`holdout_cases`、`cascade_holdout_cases` |
 | diagnostics | `src/doctor.rs` | `probe_ollama`、`probe_openai`、`port_available`、`cost_log_problem` |
@@ -323,14 +379,14 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | dashboard embedding | `src/dashboard.rs`、`src/dashboard.html` | `DASHBOARD_HTML`、上記 element ids |
 | i18n | `src/i18n.rs` | `Lang`、`detect`、`t`、`tf` |
 | JSON parser/serializer | `src/json.rs` | `JsonValue`、`parse`、`escape_string` |
-| improvement ledger | `src/improve.rs` | `Improvement`、`read_ledger`、`partition_for_review` |
+| improvement ledger | `src/improve.rs` | `Improvement`、`read_ledger`、`fold_ledger`、`summarize_ledger_log`、`for_each_ledger_entry`、`partition_for_review` |
 | decision audit | `src/decision_log.rs` | `DecisionLogger`、`DecisionEntry` |
 | PII tallies | `src/output_scan.rs` | `OutputPiiStats` |
 | OTel trace | `src/telemetry.rs` | `Span` |
 
 ---
 
-## 9. 代表再現レシピ
+## 11. 代表再現レシピ
 
 バグ報告が曖昧な時は、まずどの面かを切り分ける。
 
@@ -346,3 +402,73 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | 「budget が効かない」 | `PASTURE_BUDGET_DAILY_TOKENS` / `PASTURE_BUDGET_ACTION` / `PASTURE_SPIKE_FACTOR` と `/v1/stats` の `budget_daily_tokens_used` / `budget_daily_tokens_limit` を見る。cascade escalation にも同じ guard が入る |
 | 「dashboard が空/401」 | shell 自体は auth exempt。データは `/v1/stats` と `/v1/history` なので curl で同じ token を付けて確認。画面では `#auth`/`#token` |
 | 「cloud fallback/retry」 | primary key/provider、fallback provider、retry count、circuit breaker状態を確認。buffered path の `complete_cloud_with_fallback` の順序は primary retry → fallback cloud → local |
+
+---
+
+## 12. 確かめ方（再測定手順）
+
+### 12.1 識別子と設定表の drift check
+
+```sh
+# CLI コマンドの一次情報
+rg -n 'const USAGE|match command|"doctor"|"serve"|"route"|"chat"' src/cli.rs
+# env var 表の完全性: KNOWN_ENV の 60 件とこの地図の PASTURE_* を比較する
+rg -n 'pub const KNOWN_ENV' src/config.rs
+# dashboard element id の一次情報
+rg -n 'id="|POLL_MS|pasture_token' src/dashboard.html
+# endpoint dispatch の一次情報
+rg -n 'route_allowed_methods|handle_connection|/v1/chat/completions|/v1/responses|/v1/messages|/v1/history' src/proxy.rs
+```
+
+この地図の Rust 識別子を機械的に点検するには、backtick 内の identifier らしい文字列を抽出し、leaf 名を `src/*.rs` に対して word-match させる。`#token` のような HTML id、CLI flag、環境変数は Rust 検索対象から外し、HTML id は `src/dashboard.html`、env var は `config::KNOWN_ENV` と照合する。2026-12-14 の改訂では、この方法で dashboard id 37 件すべてと、抽出した Rust identifier を確認した（`keydown`/`textContent`/`pasture_token` は Rust ではなく dashboard JS の識別子）。
+
+### 12.2 核の流れの再測定
+
+```sh
+rustup run stable cargo build --release
+./target/release/pasture route 'hello' --json
+```
+
+routing 成功の操作数は、この binary がある状態で後者の 1 コマンド。出力の `estimated_tokens` / `predicted_output_tokens` / `predicted_total_tokens` を表と比較する。threshold は hardware-derived なのでマシンが変われば 300/800/2000 のどれかに変わり得る。
+
+proxy 成功は、local runtime 代役が `POST /api/chat` に対して次の最小 JSON を返せば再測定できる（stream 検証では NDJSON chunk と terminal `done:true` frame を返す）:
+
+```json
+{"message":{"role":"assistant","content":"fake local answer"},"done":true,"prompt_eval_count":3,"eval_count":4}
+```
+
+runtime 待受ポートを 19434 に合わせた場合:
+
+```sh
+PASTURE_OLLAMA_PORT=19434 PASTURE_COST_LOG=/tmp/pasture-featuremap-cost.jsonl \
+  ./target/release/pasture serve --addr 127.0.0.1:18645
+curl -X POST http://127.0.0.1:18645/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hello"}]}'
+```
+
+成功条件は HTTP 200、`x_pasture_route:"local"`、assistant content が返ること。local runtime が既に動いている状態では `serve` と `curl` の 2 操作、runtime 起動も数える検証 harness では 3 操作と数える。実 Ollama/model download を含む `pasture up` の操作数は、ネットワークとハードウェアに依存するためこの地図では設計上の最小値であり、実機でやり直す場合は download 有無と失敗分岐を別記録に残す。
+
+### 12.3 上限と定数の再確認
+
+```sh
+rg -n 'DEFAULT_MAX_BODY_BYTES|MAX_KEEPALIVE_REQUESTS|MAX_DEPTH|DEFAULT_CAPACITY|HISTORY_MAX_DAYS' src/http.rs src/proxy.rs src/json.rs src/idempotency.rs
+rg -n 'MAX_LOCAL_RESPONSE_BYTES|MAX_LOCAL_STREAM_RESPONSE_BYTES|65_536' src/backend.rs
+rg -n 'MAX_CLOUD_RESPONSE_BYTES|MAX_SSE_RESPONSE_BYTES|65_536' src/cloud.rs
+rg -n 'MAX_DECODE_BUDGET|MAX_DECODE_RUN|MAX_DECODE_DEPTH|MAX_DECODE_NODES' src/guard.rs
+rg -n 'DEFAULT_OUTPUT_CEIL|for_hardware|mark_unhealthy|should_attempt' src/routing.rs src/health.rs
+rg -n 'MIN_CALIBRATE_SAMPLE|DEFAULT_SWEEP_TARGETS|HOLDOUT_ACCURACY_FLOOR|CASCADE_HOLDOUT_FLOOR|OLLAMA_LOGPROBS_MIN' src/cli.rs src/calibrate.rs src/eval.rs src/doctor.rs
+```
+
+`PASTURE_*` の既定値は `impl Default for Config`、環境変数の有無は `KNOWN_ENV`、config file key は `Config::apply`/`with_env` の分岐を見る。費用定数だけは外部公表値なので、source comment の観測日（現行 2026-11-18）も一緒に確認する。
+
+### 12.4 回帰テストと E2E
+
+```sh
+rustup run stable cargo fmt --check
+rustup run stable cargo test
+rustup run stable cargo clippy --all-targets -- -D warnings
+./target/release/pasture eval
+```
+
+`cargo test` の total は suite ごとの `test result` を合算する。現行構成は lib tests、`tests/calibration_conformance.rs`、`tests/cli_onboarding.rs` の 3 系統。この改訂ではコミット前に全走した結果を最終報告へ記録し、地図には恒久的な合格数は書かない（合格数はコミットごとに変わるため）。
