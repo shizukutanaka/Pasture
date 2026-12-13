@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::backend::{EmbeddingsResponse, MockBackend, OllamaBackend};
+use std::io::Read;
 
 fn proxy_with(local: bool, cloud: bool, threshold: usize, log: &str) -> Proxy {
     let engine = RoutingEngine::new(threshold, local, cloud);
@@ -1981,6 +1982,46 @@ fn test_stats_resets_on_log_truncation() {
         "summary must reset after truncation"
     );
     assert_eq!(s2.get("local").and_then(|x| x.as_f64()), Some(1.0));
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn test_stats_streams_large_delta_and_defers_partial_line() {
+    // ADR-296: a scrape may meet a large appended delta. Every complete line in
+    // that delta must be folded exactly once, while a trailing partial line is
+    // left unconsumed and folded only after its newline arrives.
+    let log = tmp_log();
+    let p = proxy_with(true, false, 100, &log);
+    let mut content = String::new();
+    for _ in 0..2048 {
+        content.push_str(&crate::cost::CostRecord::new("local", "m", 2, 3, 0.0).to_jsonl());
+        content.push('\n');
+    }
+    let partial = crate::cost::CostRecord::new("cloud", "m", 7, 11, 0.5).to_jsonl();
+    let split = partial.len() / 2;
+    content.push_str(&partial[..split]);
+    std::fs::write(&log, &content).unwrap();
+
+    let v1 = crate::json::parse(&p.handle_stats().unwrap()).unwrap();
+    assert_eq!(v1.get("total").and_then(|x| x.as_f64()), Some(2048.0));
+    assert_eq!(v1.get("local").and_then(|x| x.as_f64()), Some(2048.0));
+    assert_eq!(v1.get("cloud").and_then(|x| x.as_f64()), Some(0.0));
+
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(f, "{}", &partial[split..]).unwrap();
+    drop(f);
+
+    let v2 = crate::json::parse(&p.handle_stats().unwrap()).unwrap();
+    assert_eq!(v2.get("total").and_then(|x| x.as_f64()), Some(2049.0));
+    assert_eq!(v2.get("cloud").and_then(|x| x.as_f64()), Some(1.0));
+    assert_eq!(
+        v2.get("completion_tokens").and_then(|x| x.as_f64()),
+        Some(2048.0 * 3.0 + 11.0)
+    );
+    let full = crate::cost::summarize(&crate::cost::read_log(&log).unwrap());
+    assert_eq!(full.total, 2049);
+    assert_eq!(full.cloud, 1);
     let _ = std::fs::remove_file(&log);
 }
 
