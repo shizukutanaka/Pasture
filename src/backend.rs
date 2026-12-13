@@ -966,6 +966,11 @@ fn send_json_post(
 
 const MAX_LOCAL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum total bytes read from a streaming local-backend response, headers
+/// included. Same value as `MAX_LOCAL_RESPONSE_BYTES`, the buffered local
+/// response cap.
+const MAX_LOCAL_STREAM_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 fn read_capped<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, BackendError> {
     let mut limited = reader.take((limit + 1) as u64);
     let mut out = Vec::new();
@@ -1189,6 +1194,7 @@ fn read_streaming_response<R: Read>(
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut header_done = false;
+    let mut total_bytes_read = 0usize;
 
     loop {
         let n = stream
@@ -1197,7 +1203,14 @@ fn read_streaming_response<R: Read>(
         if n == 0 {
             break;
         }
+        total_bytes_read += n;
+        if total_bytes_read > MAX_LOCAL_STREAM_RESPONSE_BYTES {
+            return Err(BackendError::Protocol(format!(
+                "streamed response exceeds the {MAX_LOCAL_STREAM_RESPONSE_BYTES}-byte read cap"
+            )));
+        }
         buf.extend_from_slice(&chunk[..n]);
+        let mut should_emit_lines = chunk[..n].contains(&b'\n');
 
         if !header_done {
             if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
@@ -1228,11 +1241,17 @@ fn read_streaming_response<R: Read>(
                 // Drop headers; keep only the body bytes onward.
                 buf.drain(..pos + 4);
                 header_done = true;
+                should_emit_lines = true;
             } else {
+                if buf.len() > 65_536 {
+                    return Err(BackendError::Protocol("oversized response headers".into()));
+                }
                 continue;
             }
         }
-        emit_lines(&mut buf, on_line);
+        if should_emit_lines {
+            emit_lines(&mut buf, on_line);
+        }
     }
     // Flush any trailing partial line (no newline at stream end).
     if header_done && !buf.is_empty() {
@@ -1927,5 +1946,59 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.starts_with(prefix), "{msg}");
         assert_eq!(msg[prefix.len()..].chars().count(), 200);
+    }
+
+    #[test]
+    fn test_streaming_headers_over_65536_bytes_error() {
+        let response = vec![b'x'; 65_537];
+        let mut lines = 0;
+        let err = read_streaming_response(&response[..], &mut |_| lines += 1).unwrap_err();
+        assert_eq!(lines, 0, "header bytes must not be emitted as stream lines");
+        assert!(
+            matches!(err, BackendError::Protocol(_)),
+            "oversized headers must fail closed as a protocol error: {err}"
+        );
+        assert!(
+            err.to_string().contains("oversized response headers"),
+            "error must name the header cap: {err}"
+        );
+    }
+
+    #[test]
+    fn test_streaming_response_over_read_cap_errors() {
+        let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        response.resize(response.len() + MAX_LOCAL_STREAM_RESPONSE_BYTES, b'x');
+        let mut lines = 0;
+        let err = read_streaming_response(&response[..], &mut |_| lines += 1).unwrap_err();
+        assert_eq!(
+            lines, 0,
+            "an unterminated over-cap line must not be emitted"
+        );
+        assert!(
+            matches!(err, BackendError::Protocol(_)),
+            "cap overflow must fail closed as a protocol error: {err}"
+        );
+        assert!(
+            err.to_string().contains(&format!(
+                "streamed response exceeds the {MAX_LOCAL_STREAM_RESPONSE_BYTES}-byte read cap"
+            )),
+            "error must name the read cap: {err}"
+        );
+    }
+
+    #[test]
+    fn test_streaming_response_emits_complete_lines_and_trailing_partial_line() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n\
+            {\"message\":\"one\"}\n{\"message\":\"two\"}\n{\"message\":\"tail\"}";
+        let mut lines = Vec::new();
+        read_streaming_response(&response[..], &mut |line| lines.push(line.to_string())).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                "{\"message\":\"one\"}".to_string(),
+                "{\"message\":\"two\"}".to_string(),
+                "{\"message\":\"tail\"}".to_string(),
+            ]
+        );
     }
 }
