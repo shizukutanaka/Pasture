@@ -530,27 +530,8 @@ fn run_route(config: &Config, rest: &[String]) -> i32 {
 
     // Derive budget/spike state from the cost log (best-effort; live proxy uses
     // in-memory atomics seeded from the same source at startup).
-    let today = crate::cost::today_start_secs();
-    let (today_tokens, cloud_count, cloud_sum) = match crate::cost::read_log(&config.cost_log_path)
-    {
-        Ok(records) => {
-            let today_recs: Vec<_> = records
-                .iter()
-                .filter(|r| r.ts_secs >= today && r.route == "cloud")
-                .collect();
-            let today_tokens: u64 = today_recs
-                .iter()
-                .map(|r| r.prompt_tokens + r.completion_tokens)
-                .sum();
-            let cloud_count = today_recs.len() as u64;
-            let cloud_sum: u64 = today_recs
-                .iter()
-                .map(|r| r.prompt_tokens + r.completion_tokens)
-                .sum();
-            (today_tokens, cloud_count, cloud_sum)
-        }
-        Err(_) => (0, 0, 0),
-    };
+    let (cloud_count, cloud_sum) = crate::cost::today_cloud_usage(&config.cost_log_path);
+    let today_tokens = cloud_sum;
 
     let forced = parse_route_flag(rest);
     // `--json` emits the same `pasture.route` object as HTTP POST /v1/route, so a
@@ -740,10 +721,15 @@ fn run_eval(rest: &[String]) -> i32 {
 
 /// `pasture stats`: summarize the PII-free cost log (`--json` for scripting).
 fn run_stats(config: &Config, rest: &[String]) -> i32 {
-    match crate::cost::read_log(&config.cost_log_path) {
-        Ok(recs) => {
-            let s = crate::cost::summarize(&recs);
-            if rest.iter().any(|a| a == "--json") {
+    let json_output = rest.iter().any(|a| a == "--json");
+    let scanned = if json_output {
+        crate::cost::summarize_log(&config.cost_log_path).map(|s| (s, None))
+    } else {
+        crate::cost::summarize_log_with_logprobs(&config.cost_log_path)
+    };
+    match scanned {
+        Ok((s, logprob)) => {
+            if json_output {
                 // Always valid JSON (zeros when the log is empty) for scripting.
                 println!("{}", s.to_json());
                 return 0;
@@ -799,7 +785,7 @@ fn run_stats(config: &Config, rest: &[String]) -> i32 {
             if s.cache > 0 {
                 println!("  cache saved {} backend call(s)", s.cache);
             }
-            if let Some(lp) = crate::cost::logprob_summary(&recs) {
+            if let Some(lp) = logprob {
                 println!(
                     "  cascade confidence (mean logprob): n={}, mean {:.3}, min {:.3}, p10 {:.3}, median {:.3}",
                     lp.count, lp.mean, lp.min, lp.p10, lp.median

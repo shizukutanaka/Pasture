@@ -119,18 +119,29 @@ pub fn today_start_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Count and sum prompt+completion tokens for cloud records logged today
+/// (UTC day). Returns `(count, tokens)`. Used by IMP-26 to initialise the
+/// budget counter and by the route preview's budget/spike derivation.
+///
+/// The file is streamed line by line rather than materialised. To preserve the
+/// callers' long-standing best-effort contract, a missing or unreadable/corrupt
+/// log yields `(0, 0)` — the same values those callers already used when
+/// `read_log` failed.
+pub fn today_cloud_usage(path: &str) -> (u64, u64) {
+    let today = today_start_secs();
+    fold_log(path, (0, 0), |acc, r| {
+        if r.ts_secs >= today && r.route == "cloud" {
+            acc.0 += 1;
+            acc.1 += r.prompt_tokens + r.completion_tokens;
+        }
+    })
+    .unwrap_or((0, 0))
+}
+
 /// Sum of cloud prompt+completion tokens logged today (UTC day).
 /// Used by IMP-26 to initialise the budget counter from an existing cost log.
 pub fn today_cloud_tokens(path: &str) -> u64 {
-    let today = today_start_secs();
-    let Ok(records) = read_log(path) else {
-        return 0;
-    };
-    records
-        .iter()
-        .filter(|r| r.ts_secs >= today && r.route == "cloud")
-        .map(|r| r.prompt_tokens + r.completion_tokens)
-        .sum()
+    today_cloud_usage(path).1
 }
 
 /// One UTC day's rolled-up counters (IMP-48). Same route buckets and token
@@ -215,19 +226,57 @@ fn num(v: &crate::json::JsonValue, key: &str) -> Option<f64> {
 /// silently dropped (all-record aggregation must not lose entries to a cap, so
 /// there is deliberately no line-count or byte limit).
 pub fn read_log(path: &str) -> std::io::Result<Vec<LoggedRecord>> {
+    fold_log(path, Vec::new(), |records, r| records.push(r))
+}
+
+/// Stream a cost log line by line, folding each parseable record into `init`.
+///
+/// This is the shared implementation behind the aggregate-only readers. Its
+/// error semantics deliberately match `read_log`: `NotFound` yields the initial
+/// accumulator, invalid UTF-8 in any line and any other I/O error propagate as
+/// `Err`, and lines that do not parse are silently dropped. No record-count or
+/// byte limit is imposed, preserving the all-time aggregation contract.
+fn fold_log<T>(
+    path: &str,
+    init: T,
+    mut fold: impl FnMut(&mut T, LoggedRecord),
+) -> std::io::Result<T> {
     use std::io::BufRead;
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(init),
         Err(e) => return Err(e),
     };
-    let mut records = Vec::new();
+    let mut acc = init;
     for line in std::io::BufReader::new(file).lines() {
         if let Some(r) = parse_log_line(&line?) {
-            records.push(r);
+            fold(&mut acc, r);
         }
     }
-    Ok(records)
+    Ok(acc)
+}
+
+/// Aggregate a cost log directly from its lines, without materialising every
+/// record. The result is identical to `summarize(&read_log(path)?)` for every
+/// input; only the peak-memory shape differs.
+pub fn summarize_log(path: &str) -> std::io::Result<CostSummary> {
+    fold_log(path, empty_summary(), |s, r| fold_record(s, &r))
+}
+
+/// Variant of `summarize_log` used by the human-readable stats path, which
+/// also reports logprob percentiles. Percentiles inherently require the finite
+/// logprob values, so those values are retained while the much larger record
+/// structs are still folded away line by line.
+pub(crate) fn summarize_log_with_logprobs(
+    path: &str,
+) -> std::io::Result<(CostSummary, Option<LogprobStats>)> {
+    let (summary, values) = fold_log(path, (empty_summary(), Vec::new()), |(s, values), r| {
+        fold_record(s, &r);
+        if let Some(v) = r.logprob.filter(|v| v.is_finite()) {
+            values.push(v);
+        }
+    })?;
+    Ok((summary, logprob_stats_from_values(values)))
 }
 
 /// Aggregate view of a cost log.
@@ -364,11 +413,15 @@ pub struct LogprobStats {
 pub fn logprob_summary(records: &[LoggedRecord]) -> Option<LogprobStats> {
     // Skip non-finite values: a corrupt log line (e.g. "logprob":1e400 parses to
     // inf) must not poison the mean/percentiles used by `calibrate --logprob`.
-    let mut lps: Vec<f64> = records
+    let lps: Vec<f64> = records
         .iter()
         .filter_map(|r| r.logprob)
         .filter(|v| v.is_finite())
         .collect();
+    logprob_stats_from_values(lps)
+}
+
+fn logprob_stats_from_values(mut lps: Vec<f64>) -> Option<LogprobStats> {
     if lps.is_empty() {
         return None;
     }
@@ -416,8 +469,8 @@ pub fn fold_record(s: &mut CostSummary, r: &LoggedRecord) {
     }
 }
 
-pub fn summarize(records: &[LoggedRecord]) -> CostSummary {
-    let mut s = CostSummary {
+fn empty_summary() -> CostSummary {
+    CostSummary {
         total: 0,
         local: 0,
         cloud: 0,
@@ -427,7 +480,11 @@ pub fn summarize(records: &[LoggedRecord]) -> CostSummary {
         cloud_cost_usd: 0.0,
         local_prompt_tokens: 0,
         local_completion_tokens: 0,
-    };
+    }
+}
+
+pub fn summarize(records: &[LoggedRecord]) -> CostSummary {
+    let mut s = empty_summary();
     for r in records {
         fold_record(&mut s, r);
     }
@@ -590,6 +647,148 @@ mod tests {
         assert_eq!(records[0].prompt_tokens, 1);
         assert_eq!(records[1].route, "cloud");
         assert_eq!(records[1].cost_usd, 0.5);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_summarize_log_matches_summarize_read_log() {
+        // ADR-297: streaming aggregation must be byte-for-byte equivalent in
+        // meaning to the materializing read path, including broken-line drops.
+        let path = format!(
+            "{}/pasture_cost_summarize_stream_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let a = CostRecord::new("local", "m", 10, 5, 0.0);
+        let b = CostRecord::new("cloud", "m", 20, 8, 0.01);
+        let c = CostRecord::new("semantic_cache", "m", 3, 2, 0.0);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\nnot json\n{}\n{}\n",
+                a.to_jsonl(),
+                b.to_jsonl(),
+                c.to_jsonl()
+            ),
+        )
+        .unwrap();
+        let expected = summarize(&read_log(&path).unwrap());
+        let streamed = summarize_log(&path).unwrap();
+        assert_eq!(streamed, expected);
+        assert_eq!(
+            (
+                streamed.total,
+                streamed.local,
+                streamed.cloud,
+                streamed.cache
+            ),
+            (3, 1, 1, 1)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_summarize_log_rejects_invalid_utf8() {
+        // The streaming aggregate preserves read_log's error semantics: any
+        // non-UTF-8 line is an I/O error, not a silently skipped bad record.
+        let path = format!(
+            "{}/pasture_cost_summarize_utf8_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let mut bytes = CostRecord::new("local", "m", 1, 1, 0.0)
+            .to_jsonl()
+            .into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(summarize_log(&path).is_err());
+        assert!(summarize_log_with_logprobs(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_today_cloud_usage_counts_only_today_cloud_records() {
+        // The route-preview budget derivation needs today's cloud count and
+        // token sum only: yesterday's cloud records and today's non-cloud
+        // records must not contribute.
+        let path = format!(
+            "{}/pasture_cost_today_usage_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let today = today_start_secs();
+        let rec = |ts_secs: u64, route: &'static str, prompt: u64, completion: u64| CostRecord {
+            ts_secs,
+            route,
+            model: "m".to_string(),
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cost_usd: 0.0,
+            logprob: None,
+        };
+        let rows = [
+            rec(today.saturating_sub(1), "cloud", 100, 10),
+            rec(today, "cloud", 20, 3),
+            rec(today + 1, "cloud", 30, 4),
+            rec(today + 2, "local", 1000, 1000),
+            rec(today + 3, "semantic_cache", 1000, 1000),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|r| r.to_jsonl())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        assert_eq!(today_cloud_usage(&path), (2, 20 + 3 + 30 + 4));
+        assert_eq!(today_cloud_tokens(&path), 20 + 3 + 30 + 4);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            today_cloud_usage(&path),
+            (0, 0),
+            "missing log is zero usage"
+        );
+    }
+
+    #[test]
+    fn test_summarize_log_with_logprobs_matches_materialized_path() {
+        // Human-readable stats still needs exact logprob percentiles. Folding
+        // rows while retaining only finite logprob values must give the same
+        // summary and distribution as the old materialized-records path.
+        let path = format!(
+            "{}/pasture_cost_stream_logprob_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let rows = [
+            CostRecord::new("local", "m", 10, 5, 0.0).with_logprob(Some(-0.2)),
+            CostRecord::new("local", "m", 11, 6, 0.0).with_logprob(Some(-0.4)),
+            CostRecord::new("cloud", "m", 20, 8, 0.01),
+        ];
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(|r| r.to_jsonl())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let records = read_log(&path).unwrap();
+        let (summary, stats) = summarize_log_with_logprobs(&path).unwrap();
+        assert_eq!(summary, summarize(&records));
+        assert_eq!(stats, logprob_summary(&records));
         let _ = std::fs::remove_file(&path);
     }
 
