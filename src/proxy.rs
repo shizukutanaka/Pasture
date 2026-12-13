@@ -12,7 +12,7 @@ use crate::http::*;
 use crate::json::{escape_string, parse, JsonValue};
 use crate::response::*;
 use crate::routing::{Decision, Route, RoutingEngine};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -2466,9 +2466,11 @@ impl Proxy {
     /// Prometheus scrape. The result is byte-identical to `summarize(read_log())`.
     /// A shrunk file (rotation/truncation) resets the cache and re-reads in full.
     /// Only complete lines (ending in `\n`) are consumed, so a scrape that races a
-    /// half-written record simply folds it on the next call.
+    /// half-written record simply folds it on the next call. The delta is streamed
+    /// line by line, so peak memory follows the longest line rather than the whole
+    /// appended byte range.
     fn live_cost_summary(&self) -> Result<crate::cost::CostSummary, ProxyError> {
-        use std::io::{Seek, SeekFrom};
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
         let mut guard = self
             .metrics_cache
             .lock()
@@ -2486,20 +2488,43 @@ impl Proxy {
         if cur_len > guard.0 {
             if let Ok(mut f) = std::fs::File::open(&self.cost_log_path) {
                 if f.seek(SeekFrom::Start(guard.0)).is_ok() {
-                    let mut buf = Vec::new();
-                    if f.read_to_end(&mut buf).is_ok() {
-                        // Consume only up to the last newline; a trailing partial
-                        // line is left for the next call (re-read once complete).
-                        let consumed = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1);
-                        if let Some(end) = consumed {
-                            let text = String::from_utf8_lossy(&buf[..end]);
-                            for line in text.lines() {
-                                if let Some(rec) = crate::cost::parse_log_line(line) {
-                                    crate::cost::fold_record(&mut guard.1, &rec);
+                    // Fold into a scratch summary and commit only after a clean
+                    // EOF. This preserves the old read_to_end failure shape: an
+                    // I/O error mid-delta leaves the cache untouched (and thus
+                    // cannot double-count the lines already read) instead of
+                    // surfacing an error to the scrape.
+                    let mut summary = guard.1.clone();
+                    let mut consumed = 0u64;
+                    let mut reader = BufReader::new(f);
+                    let mut read_failed = false;
+                    let mut bytes = Vec::new();
+                    loop {
+                        bytes.clear();
+                        match reader.read_until(b'\n', &mut bytes) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if bytes.last() != Some(&b'\n') {
+                                    // EOF before a newline: keep this partial
+                                    // record unconsumed for the next scrape.
+                                    break;
                                 }
+                                let text = String::from_utf8_lossy(&bytes);
+                                for line in text.lines() {
+                                    if let Some(rec) = crate::cost::parse_log_line(line) {
+                                        crate::cost::fold_record(&mut summary, &rec);
+                                    }
+                                }
+                                consumed += n as u64;
                             }
-                            guard.0 += end as u64;
+                            Err(_) => {
+                                read_failed = true;
+                                break;
+                            }
                         }
+                    }
+                    if !read_failed {
+                        guard.0 += consumed;
+                        guard.1 = summary;
                     }
                 }
             }
