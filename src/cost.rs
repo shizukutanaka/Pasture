@@ -206,13 +206,28 @@ fn num(v: &crate::json::JsonValue, key: &str) -> Option<f64> {
 }
 
 /// Read and parse all records from a cost log file (missing file -> empty).
+///
+/// Streams the file line by line through a `BufReader` instead of slurping the
+/// whole log into one `String`, so peak memory is one line plus the returned
+/// records rather than a full copy of the file's contents. The error semantics
+/// are unchanged: `NotFound` yields an empty vec, invalid UTF-8 in any line and
+/// any other I/O error propagate as `Err`, and lines that do not parse are
+/// silently dropped (all-record aggregation must not lose entries to a cap, so
+/// there is deliberately no line-count or byte limit).
 pub fn read_log(path: &str) -> std::io::Result<Vec<LoggedRecord>> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
+    use std::io::BufRead;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    Ok(content.lines().filter_map(parse_log_line).collect())
+    let mut records = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        if let Some(r) = parse_log_line(&line?) {
+            records.push(r);
+        }
+    }
+    Ok(records)
 }
 
 /// Aggregate view of a cost log.
@@ -525,6 +540,56 @@ mod tests {
             );
         }
         assert_eq!(read_log(&path).unwrap().len(), total, "no record lost");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_log_rejects_invalid_utf8() {
+        // read_log streams lines via BufReader, which must preserve the old
+        // read_to_string contract: any non-UTF-8 byte makes the whole read
+        // fail rather than silently truncating or lossy-decoding.
+        let path = format!(
+            "{}/pasture_cost_utf8_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let mut bytes = CostRecord::new("local", "m", 1, 1, 0.0)
+            .to_jsonl()
+            .into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(read_log(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_log_skips_broken_lines_keeps_order() {
+        // Valid records interleaved with unparseable lines: only the valid
+        // records come back, in file order.
+        let path = format!(
+            "{}/pasture_cost_broken_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let a = CostRecord::new("local", "m", 1, 2, 0.0);
+        let b = CostRecord::new("cloud", "m", 3, 4, 0.5);
+        let content = format!(
+            "{}\nnot json\n{}\n{{\"route\":123}}\n\n",
+            a.to_jsonl(),
+            b.to_jsonl()
+        );
+        std::fs::write(&path, content).unwrap();
+        let records = read_log(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].route, "local");
+        assert_eq!(records[0].prompt_tokens, 1);
+        assert_eq!(records[1].route, "cloud");
+        assert_eq!(records[1].cost_usd, 0.5);
         let _ = std::fs::remove_file(&path);
     }
 
