@@ -279,13 +279,28 @@ pub fn parse_ledger(content: &str) -> Vec<Improvement> {
 
 /// Read and parse a ledger file. A missing file yields an empty ledger (so the
 /// command degrades gracefully when run outside the repo), matching `cost::read_log`.
+///
+/// The file is streamed line by line rather than slurped into one `String`, so
+/// peak memory is one line plus the returned entries rather than a full copy of
+/// the ledger as text plus those entries. The error semantics are unchanged:
+/// invalid UTF-8 in any line and any other I/O error propagate as `Err`, while
+/// blank lines, comments, malformed JSON, and unknown statuses are silently
+/// dropped. There is deliberately no byte or entry cap: the ledger is an
+/// append-only historical record whose old entries must not be dropped.
 pub fn read_ledger(path: &str) -> std::io::Result<Vec<Improvement>> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
+    use std::io::BufRead;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    Ok(parse_ledger(&content))
+    let mut items = Vec::new();
+    for line in std::io::BufReader::new(file).lines() {
+        if let Some(it) = parse_line(&line?) {
+            items.push(it);
+        }
+    }
+    Ok(items)
 }
 
 /// Stream ledger entries line by line, folding them into `summary` and copying
@@ -472,6 +487,33 @@ mod tests {
     fn test_read_missing_file_is_empty() {
         let items = read_ledger("/no/such/ledger.jsonl").unwrap();
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn test_read_ledger_matches_parse_ledger_order_and_drops() {
+        let first = r#"{"id":"a","title":"add field","change":"add api field","reason":"client parity","effect":"2 tests","status":"shipped","grounding":"ADR-a"}"#;
+        let second = r#"{"id":"b","title":"auth gate","change":"add auth token","reason":"security","effect":"5 tests","status":"shipped","grounding":"ADR-b"}"#;
+        let body = format!("{first}\nbroken\n\n# comment\n{second}\n{{\"status\":\"bogus\"}}\n");
+        let path = write_test_ledger("read_matches_parse", &body);
+        assert_eq!(read_ledger(&path).unwrap(), parse_ledger(&body));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_read_ledger_rejects_invalid_utf8() {
+        // The line-streaming implementation preserves read_to_string's contract:
+        // non-UTF-8 bytes make the whole read fail rather than silently dropping
+        // or lossy-decoding the affected line.
+        let path = temp_ledger_path("read_invalid_utf8");
+        let _ = std::fs::remove_file(&path);
+        let mut bytes =
+            br#"{"id":"a","title":"t","change":"c","reason":"r","effect":"e","status":"shipped"}"#
+                .to_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(read_ledger(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
