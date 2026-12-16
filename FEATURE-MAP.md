@@ -369,7 +369,7 @@ typo/数値不正は `config::env_warnings` が stderr に一度だけ警告す�
 | health/circuit breaker | `src/health.rs` | `BackendHealth`、`HealthStatus`、`should_attempt`、`mark_*` |
 | rate limit | `src/ratelimit.rs` | `RateLimiter`、`allow`、`retry_after_secs`、`snapshot` |
 | idempotency | `src/idempotency.rs` | `IdempotencyStore`、`DEFAULT_CAPACITY` |
-| cost/accounting | `src/cost.rs` | `CostRecord`、`read_log`、`summarize_log`、`summarize_log_with_logprobs`、`calibrate_columns_log`、`daily_summaries_log`、`gateway_fee_estimate` |
+| cost/accounting | `src/cost.rs` | `CostRecord`、`read_log`、`LogRecordReader`、`summarize_log`、`summarize_log_with_logprobs`、`calibrate_columns_log`、`daily_summaries_log`、`gateway_fee_estimate` |
 | calibration | `src/calibrate.rs` | `calibrate_threshold`、`sweep_*`、`ErrorCurve`、`signal_auroc` |
 | eval harness | `src/eval.rs` | `run_eval`、`default_cases`、`holdout_cases`、`cascade_holdout_cases` |
 | diagnostics | `src/doctor.rs` | `probe_ollama`、`probe_openai`、`port_available`、`cost_log_problem` |

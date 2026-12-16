@@ -16,6 +16,13 @@ fn proxy_with(local: bool, cloud: bool, threshold: usize, log: &str) -> Proxy {
     )
 }
 
+fn read_cost_log(path: &str) -> Vec<crate::cost::LoggedRecord> {
+    crate::cost::read_log(path)
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap()
+}
+
 fn tmp_log() -> String {
     std::env::temp_dir()
         .join(format!(
@@ -1937,7 +1944,7 @@ fn test_stats_incremental_matches_full_reread() {
     append("cloud", 1, 1);
     let v2 = crate::json::parse(&p.handle_stats().unwrap()).unwrap();
     // Compare every field to a fresh full re-read of the same log.
-    let full = crate::cost::summarize(&crate::cost::read_log(&log).unwrap()).to_json();
+    let full = crate::cost::summarize(&read_cost_log(&log)).to_json();
     let vf = crate::json::parse(&full).unwrap();
     for key in [
         "total",
@@ -2019,7 +2026,7 @@ fn test_stats_streams_large_delta_and_defers_partial_line() {
         v2.get("completion_tokens").and_then(|x| x.as_f64()),
         Some(2048.0 * 3.0 + 11.0)
     );
-    let full = crate::cost::summarize(&crate::cost::read_log(&log).unwrap());
+    let full = crate::cost::summarize(&read_cost_log(&log));
     assert_eq!(full.total, 2049);
     assert_eq!(full.cloud, 1);
     let _ = std::fs::remove_file(&log);
@@ -4792,7 +4799,7 @@ fn test_finalize_streamed_accounts_without_client_io() {
         0,
     );
     // Cost record written.
-    let recs = crate::cost::read_log(&cost_log).unwrap();
+    let recs = read_cost_log(&cost_log);
     assert_eq!(recs.len(), 1, "completion must be cost-logged");
     assert_eq!(recs[0].route, "local");
     // OTel span emitted.
@@ -7859,7 +7866,7 @@ fn test_cloud_cost_logged_from_pricing() {
         tool_calls: None,
     };
     p.log_cost("cloud", &r, None, 0);
-    let recs = crate::cost::read_log(&log).unwrap();
+    let recs = read_cost_log(&log);
     assert_eq!(recs.len(), 1);
     assert!(
         (recs[0].cost_usd - 0.0075).abs() < 1e-9,
@@ -7884,7 +7891,7 @@ fn test_local_and_cache_cost_zero_even_with_pricing() {
     };
     p.log_cost("local", &r, None, 0);
     p.log_cost("cache", &r, None, 0);
-    let recs = crate::cost::read_log(&log).unwrap();
+    let recs = read_cost_log(&log);
     assert_eq!(recs.len(), 2);
     assert!(
         recs.iter().all(|r| r.cost_usd == 0.0),
@@ -7907,7 +7914,7 @@ fn test_cloud_price_clamps_negative_and_nonfinite() {
         tool_calls: None,
     };
     p.log_cost("cloud", &r, None, 0);
-    let recs = crate::cost::read_log(&log).unwrap();
+    let recs = read_cost_log(&log);
     assert_eq!(recs[0].cost_usd, 0.0, "bad prices must clamp to 0");
     let _ = std::fs::remove_file(&log);
 }
@@ -7926,7 +7933,7 @@ fn test_no_pricing_keeps_cost_zero() {
         tool_calls: None,
     };
     p.log_cost("cloud", &r, None, 0);
-    let recs = crate::cost::read_log(&log).unwrap();
+    let recs = read_cost_log(&log);
     assert_eq!(recs[0].cost_usd, 0.0);
     let _ = std::fs::remove_file(&log);
 }

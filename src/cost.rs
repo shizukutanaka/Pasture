@@ -4,7 +4,7 @@
 use crate::json::escape_string;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One cost record. Local routes always cost 0.0 USD.
@@ -227,17 +227,66 @@ fn num(v: &crate::json::JsonValue, key: &str) -> Option<f64> {
     }
 }
 
-/// Read and parse all records from a cost log file (missing file -> empty).
+/// Lazy iterator over the parseable records in a cost log.
 ///
-/// Streams the file line by line through a `BufReader` instead of slurping the
-/// whole log into one `String`, so peak memory is one line plus the returned
-/// records rather than a full copy of the file's contents. The error semantics
-/// are unchanged: `NotFound` yields an empty vec, invalid UTF-8 in any line and
-/// any other I/O error propagate as `Err`, and lines that do not parse are
-/// silently dropped (all-record aggregation must not lose entries to a cap, so
-/// there is deliberately no line-count or byte limit).
-pub fn read_log(path: &str) -> std::io::Result<Vec<LoggedRecord>> {
-    fold_log(path, Vec::new(), |records, r| records.push(r))
+/// Malformed lines are silently dropped, matching the long-standing log-read
+/// contract. A line that cannot be read as UTF-8, or any other I/O failure,
+/// is yielded once as `Err` and ends the iterator. No record-count or byte
+/// limit is imposed, preserving the all-time aggregation contract.
+pub struct LogRecordReader {
+    lines: Option<std::io::Lines<BufReader<std::fs::File>>>,
+    failed: bool,
+}
+
+impl Iterator for LogRecordReader {
+    type Item = std::io::Result<LoggedRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let lines = self.lines.as_mut()?;
+        loop {
+            match lines.next() {
+                Some(Ok(line)) => {
+                    if let Some(record) = parse_log_line(&line) {
+                        return Some(Ok(record));
+                    }
+                }
+                Some(Err(e)) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+                None => return None,
+            }
+        }
+    }
+}
+
+/// Open a cost log for lazy, line-by-line record iteration (missing file ->
+/// empty iterator).
+///
+/// Opening the file is eager, but reading and parsing are lazy: peak memory is
+/// one line plus the caller's own aggregation state, not the number of records.
+/// `NotFound` yields an empty iterator; other open errors are returned eagerly;
+/// read/UTF-8 errors are returned by the iterator. Callers that `collect` the
+/// iterator intentionally reintroduce memory proportional to the record count,
+/// so aggregate consumers should fold records as they arrive instead.
+pub fn read_log(path: &str) -> std::io::Result<LogRecordReader> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogRecordReader {
+                lines: None,
+                failed: false,
+            })
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(LogRecordReader {
+        lines: Some(BufReader::new(file).lines()),
+        failed: false,
+    })
 }
 
 /// Stream a cost log line by line, folding each parseable record into `init`.
@@ -252,24 +301,16 @@ fn fold_log<T>(
     init: T,
     mut fold: impl FnMut(&mut T, LoggedRecord),
 ) -> std::io::Result<T> {
-    use std::io::BufRead;
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(init),
-        Err(e) => return Err(e),
-    };
     let mut acc = init;
-    for line in std::io::BufReader::new(file).lines() {
-        if let Some(r) = parse_log_line(&line?) {
-            fold(&mut acc, r);
-        }
+    for record in read_log(path)? {
+        fold(&mut acc, record?);
     }
     Ok(acc)
 }
 
 /// Aggregate a cost log directly into per-UTC-day summaries, without
-/// materialising every record. The result is identical to
-/// `daily_summaries(&read_log(path)?, max_days)` for every input, including
+/// materialising every record. The result is identical to collecting the
+/// records yielded by `read_log(path)?` and applying `daily_summaries`, including
 /// missing-file, invalid-UTF-8, broken-line, ordering, and truncation behaviour;
 /// only the peak-memory shape differs.
 pub fn daily_summaries_log(path: &str, max_days: usize) -> std::io::Result<Vec<DailySummary>> {
@@ -280,8 +321,8 @@ pub fn daily_summaries_log(path: &str, max_days: usize) -> std::io::Result<Vec<D
 }
 
 /// Aggregate a cost log directly from its lines, without materialising every
-/// record. The result is identical to `summarize(&read_log(path)?)` for every
-/// input; only the peak-memory shape differs.
+/// record. The result is identical to collecting the records yielded by
+/// `read_log(path)?` and applying `summarize`; only the peak-memory shape differs.
 pub fn summarize_log(path: &str) -> std::io::Result<CostSummary> {
     fold_log(path, empty_summary(), |s, r| fold_record(s, &r))
 }
@@ -304,10 +345,10 @@ pub(crate) fn summarize_log_with_logprobs(
 
 /// Read only the two columns calibration consumes — every record's prompt-token
 /// count and every present logprob value — without materialising every record.
-/// The result is identical to deriving those columns from `read_log(path)?` for
-/// every input; only the peak-memory shape differs. Logprob values are collected
-/// exactly as present (`Some` values are not filtered), matching calibration's
-/// long-standing input semantics.
+/// The result is identical to deriving those columns from the collected records
+/// yielded by `read_log(path)?` for every input; only the peak-memory shape
+/// differs. Logprob values are collected exactly as present (`Some` values are
+/// not filtered), matching calibration's long-standing input semantics.
 pub fn calibrate_columns_log(path: &str) -> std::io::Result<(Vec<u64>, Vec<f64>)> {
     fold_log(path, (Vec::new(), Vec::new()), |(tokens, logprobs), r| {
         tokens.push(r.prompt_tokens);
@@ -560,6 +601,13 @@ fn format_logprob(v: f64) -> String {
 mod tests {
     use super::*;
 
+    fn read_log_vec(path: &str) -> Vec<LoggedRecord> {
+        read_log(path)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap()
+    }
+
     #[test]
     fn test_to_jsonl_local_zero_cost() {
         let r = CostRecord {
@@ -596,8 +644,8 @@ mod tests {
         // ADR-162: append_to must write each record as exactly one line even under
         // concurrent appends from many threads (the thread-per-connection server).
         // writeln! issued the content and the '\n' as two syscalls, which could
-        // interleave and concatenate two records on one line; read_log's filter_map
-        // would then silently drop both. A single write_all keeps each record intact.
+        // interleave and concatenate two records on one line; read_log's malformed-line
+        // skip would then silently drop both. A single write_all keeps each record intact.
         let path = format!(
             "{}/pasture_cost_concurrent_{}_{}.jsonl",
             std::env::temp_dir().display(),
@@ -634,15 +682,28 @@ mod tests {
                 "every line must be a parseable record: {line:?}"
             );
         }
-        assert_eq!(read_log(&path).unwrap().len(), total, "no record lost");
+        assert_eq!(read_log_vec(&path).len(), total, "no record lost");
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
+    fn test_read_log_missing_file_iterates_empty() {
+        let path = format!(
+            "{}/pasture_cost_missing_iterator_{}_{}.jsonl",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            now_secs(),
+        );
+        let _ = std::fs::remove_file(&path);
+        let mut records = read_log(&path).unwrap();
+        assert!(records.next().is_none());
+    }
+
+    #[test]
     fn test_read_log_rejects_invalid_utf8() {
-        // read_log streams lines via BufReader, which must preserve the old
-        // read_to_string contract: any non-UTF-8 byte makes the whole read
-        // fail rather than silently truncating or lossy-decoding.
+        // read_log streams lines via BufReader. Fully consuming the iterator
+        // preserves the old read_to_string contract: any non-UTF-8 byte fails
+        // the read rather than silently truncating or lossy-decoding.
         let path = format!(
             "{}/pasture_cost_utf8_{}_{}.jsonl",
             std::env::temp_dir().display(),
@@ -656,7 +717,13 @@ mod tests {
         bytes.push(b'\n');
         bytes.extend_from_slice(&[0xff, 0xfe]);
         std::fs::write(&path, bytes).unwrap();
-        assert!(read_log(&path).is_err());
+        let mut records = read_log(&path).unwrap();
+        assert!(records.next().unwrap().is_ok(), "first line is valid");
+        assert!(
+            records.next().unwrap().is_err(),
+            "invalid UTF-8 must surface as an iterator error"
+        );
+        assert!(records.next().is_none(), "an I/O error ends iteration");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -679,7 +746,7 @@ mod tests {
             b.to_jsonl()
         );
         std::fs::write(&path, content).unwrap();
-        let records = read_log(&path).unwrap();
+        let records = read_log_vec(&path);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].route, "local");
         assert_eq!(records[0].prompt_tokens, 1);
@@ -712,7 +779,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let expected = summarize(&read_log(&path).unwrap());
+        let expected = summarize(&read_log_vec(&path));
         let streamed = summarize_log(&path).unwrap();
         assert_eq!(streamed, expected);
         assert_eq!(
@@ -785,7 +852,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let records = read_log(&path).unwrap();
+        let records = read_log_vec(&path);
         for max_days in [0, 2, 30] {
             assert_eq!(
                 daily_summaries_log(&path, max_days).unwrap(),
@@ -905,7 +972,7 @@ mod tests {
                 + "\n",
         )
         .unwrap();
-        let records = read_log(&path).unwrap();
+        let records = read_log_vec(&path);
         let (summary, stats) = summarize_log_with_logprobs(&path).unwrap();
         assert_eq!(summary, summarize(&records));
         assert_eq!(stats, logprob_summary(&records));
@@ -939,7 +1006,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let records = read_log(&path).unwrap();
+        let records = read_log_vec(&path);
         let expected = (
             records.iter().map(|r| r.prompt_tokens).collect::<Vec<_>>(),
             records.iter().filter_map(|r| r.logprob).collect::<Vec<_>>(),
