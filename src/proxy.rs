@@ -2463,7 +2463,8 @@ impl Proxy {
     /// incrementally (IMP-32, ADR-151). Each call folds only the cost-log lines
     /// appended since the previous call into a cached running summary, instead of
     /// re-reading and re-parsing the whole (unbounded-growing) log on every
-    /// Prometheus scrape. The result is byte-identical to `summarize(read_log())`.
+    /// Prometheus scrape. The result is byte-identical to a fresh full streamed
+    /// `summarize_log` pass.
     /// A shrunk file (rotation/truncation) resets the cache and re-reads in full.
     /// Only complete lines (ending in `\n`) are consumed, so a scrape that races a
     /// half-written record simply folds it on the next call. The delta is streamed
