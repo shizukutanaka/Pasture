@@ -74,6 +74,14 @@ fn option_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.get(idx + 1).map(|s| s.as_str())
 }
 
+fn calibrate_target(rest: &[String], default: f64) -> f64 {
+    option_value(rest, "--target")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+        .clamp(0.0, 1.0)
+}
+
 /// Format a human-readable description of a routing decision (testable).
 pub fn route_decision_text(engine: &RoutingEngine, text: &str, forced: Option<Route>) -> String {
     match engine.decide(text, forced) {
@@ -1581,10 +1589,7 @@ fn run_calibrate(config: &Config, rest: &[String]) -> i32 {
     if rest.iter().any(|a| a == "--sweep") {
         return run_calibrate_sweep(config, lang, logprob_mode);
     }
-    let target = option_value(rest, "--target")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.2)
-        .clamp(0.0, 1.0);
+    let target = calibrate_target(rest, 0.2);
     match crate::cost::calibrate_columns_log(&config.cost_log_path) {
         Ok((tokens, lps)) => {
             if logprob_mode {
@@ -1956,10 +1961,7 @@ fn run_calibrate_error(lang: crate::i18n::Lang, rest: &[String]) -> i32 {
         eprintln!("{}", t(lang, "calibrate.error.labels-required"));
         return 1;
     };
-    let target = option_value(rest, "--target")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.1)
-        .clamp(0.0, 1.0);
+    let target = calibrate_target(rest, 0.1);
     let labeled = match crate::calibrate::load_labeled_logprobs(labels_path) {
         Ok(l) => l,
         Err(e) => {
@@ -2686,6 +2688,25 @@ start with [!!]; `doctor.problems` tells the user to look for [!!]",
     fn test_option_value_missing() {
         let args = vec!["--addr".to_string()];
         assert_eq!(option_value(&args, "--addr"), None);
+    }
+
+    #[test]
+    fn test_calibrate_target_rejects_non_finite_and_unparseable_values() {
+        for value in ["NaN", "nan", "inf", "-inf", "1e999", "bogus"] {
+            let args = vec!["--target".to_string(), value.to_string()];
+            assert_eq!(calibrate_target(&args, 0.2), 0.2, "{value}");
+        }
+        assert_eq!(calibrate_target(&[], 0.2), 0.2);
+    }
+
+    #[test]
+    fn test_calibrate_target_accepts_finite_values_and_clamps_range() {
+        let args = vec!["--target".to_string(), "0.5".to_string()];
+        assert_eq!(calibrate_target(&args, 0.2), 0.5);
+        let args = vec!["--target".to_string(), "2".to_string()];
+        assert_eq!(calibrate_target(&args, 0.2), 1.0);
+        let args = vec!["--target".to_string(), "-1".to_string()];
+        assert_eq!(calibrate_target(&args, 0.2), 0.0);
     }
 
     #[test]
