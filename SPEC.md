@@ -610,7 +610,7 @@ wins). Variables:
 | `PASTURE_CACHE_TTL` | `0` | cached-entry TTL in seconds; 0 = no TTL (FIFO only) |
 | `PASTURE_CACHE_CONTROL` | off | inject Anthropic `cache_control` prompt-caching hint (no-op for OpenAI) |
 | `PASTURE_STRUCTURED_LOCAL` | _(off)_ | when set, pure structured-output markers (`as json`, `csv format`, `markdown table`, `yaml`, …) no longer force a cloud escalation and route on length/other signals; code-generation markers still escalate (§4, ADR-256) |
-| `PASTURE_HARD_PROMPTS` | _(off)_ | path to known-hard-prompts file; near-matches escalate to cloud (IMP-14) |
+| `PASTURE_HARD_PROMPTS` | _(off)_ | path to known-hard-prompts file (16 MiB maximum); near-matches escalate to cloud (IMP-14) |
 | `PASTURE_HARD_THRESHOLD` | `0.85` | cosine similarity at which a prompt counts as "near a known-hard prompt" |
 | `PASTURE_SKILLS` | _(off)_ | skill→route overrides, e.g. `code:local,math:cloud` (IMP-25) |
 | `PASTURE_SYSTEM_PROMPT` | _(off)_ | system prompt prepended to every proxied request |

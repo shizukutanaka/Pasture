@@ -211,7 +211,7 @@ config file as `key = value`, using the lower-case name with the prefix dropped
 | `PASTURE_LOCAL_ONLY` | _(off)_ | route all traffic local; cloud backend disabled (GPU-less / air-gapped use) |
 | `PASTURE_SKILLS` | _(off)_ | pin detected task types to a backend: `code:local,summarize:cloud` (`code`, `math`, `reason`, `summarize`, `translate`); checked before generic hard signals |
 | `PASTURE_STRUCTURED_LOCAL` | _(off)_ | stop pure structured-output markers (`as json`, `csv format`, `markdown table`, …) forcing a cloud escalation; code-generation markers still escalate |
-| `PASTURE_HARD_PROMPTS` | _(off)_ | file of prompts your local model handles badly, one per line; anything embedding-similar escalates to cloud |
+| `PASTURE_HARD_PROMPTS` | _(off)_ | file of prompts your local model handles badly, one per line (16 MiB maximum); anything embedding-similar escalates to cloud |
 | `PASTURE_HARD_THRESHOLD` | `0.85` | cosine similarity at which a prompt counts as "near a known-hard prompt" |
 | `PASTURE_CASCADE` | _(off)_ | answer locally first and escalate only when the local answer is weak (needs the `cloud` feature and a key) |
 | `PASTURE_CASCADE_LOGPROB` | `-1.0` | mean-logprob threshold below which a cascade answer is escalated; works with Ollama ≥ 0.12.11 (older builds fall back to a text heuristic; `pasture doctor` tells you which you have) |

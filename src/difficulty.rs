@@ -17,11 +17,25 @@
 //! training — just examples — and stays zero-dependency (local embeddings).
 
 use crate::cache::cosine_similarity;
+use std::io::Read;
+
+const MAX_HARD_PROMPTS_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Load known-hard prompts from a plain-text file: one prompt per line.
 /// Blank lines and lines starting with `#` are skipped.
 pub fn load_hard_prompts(path: &str) -> Result<Vec<String>, String> {
-    let body = std::fs::read_to_string(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_HARD_PROMPTS_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot open {path}: {e}"))?;
+    if bytes.len() > MAX_HARD_PROMPTS_FILE_BYTES {
+        return Err(format!(
+            "known-hard prompts file {path} exceeds the 16 MiB read cap"
+        ));
+    }
+    let body = String::from_utf8(bytes)
+        .map_err(|_| format!("cannot open {path}: stream did not contain valid UTF-8"))?;
     Ok(body
         .lines()
         .map(str::trim)
@@ -101,6 +115,35 @@ mod tests {
     fn test_load_hard_prompts_empty_file() {
         let p = tmp_prompts("empty", "# only a comment\n");
         assert_eq!(load_hard_prompts(p.to_str().unwrap()).unwrap().len(), 0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_load_hard_prompts_rejects_invalid_utf8_with_reason() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!(
+            "pasture_hard_invalid_utf8_{}.txt",
+            std::process::id()
+        ));
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(b"good\n\xff\n").unwrap();
+        drop(f);
+        let err = load_hard_prompts(p.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("stream did not contain valid UTF-8"), "{err}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_load_hard_prompts_rejects_oversized_file_with_reason() {
+        let p =
+            std::env::temp_dir().join(format!("pasture_hard_oversized_{}.txt", std::process::id()));
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len((MAX_HARD_PROMPTS_FILE_BYTES + 1) as u64).unwrap();
+        let err = load_hard_prompts(p.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.contains("exceeds the 16 MiB read cap") && err.contains(p.to_str().unwrap()),
+            "{err}"
+        );
         let _ = std::fs::remove_file(&p);
     }
 }
