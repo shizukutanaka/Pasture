@@ -972,7 +972,7 @@ pub fn read_sse_body<R: std::io::Read>(
         on_delta,
         &mut stream_usage,
         &mut tool_acc,
-    );
+    )?;
     loop {
         let n = reader
             .read(&mut chunk)
@@ -994,7 +994,7 @@ pub fn read_sse_body<R: std::io::Read>(
             on_delta,
             &mut stream_usage,
             &mut tool_acc,
-        );
+        )?;
     }
     let tool_calls = tool_acc.finish();
     // A pure tool-call stream has empty content but a tool_calls array, so the
@@ -1022,12 +1022,13 @@ fn emit_sse_lines(
     on_delta: &mut dyn FnMut(&str),
     stream_usage: &mut Option<(u64, u64)>,
     tool_acc: &mut ToolCallAccumulator,
-) -> bool {
+) -> Result<bool, BackendError> {
     let mut saw_done = false;
     line_buf.extend_from_slice(incoming);
     while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = line_buf.drain(..=pos).collect();
-        let s = String::from_utf8_lossy(&line);
+        let s = std::str::from_utf8(&line)
+            .map_err(|_| BackendError::Protocol("stream line is not valid UTF-8".to_string()))?;
         match provider.parse_stream_line(s.trim()) {
             Some(OpenAiStreamEvent::Delta(d)) => {
                 content.push_str(&d);
@@ -1047,7 +1048,7 @@ fn emit_sse_lines(
             _ => {}
         }
     }
-    saw_done
+    Ok(saw_done)
 }
 
 fn find_crlf2(buf: &[u8]) -> Option<usize> {
@@ -1278,9 +1279,22 @@ fn usage(v: &JsonValue, pk: &str, ck: &str) -> (u64, u64) {
 /// Parse a raw HTTP response into (status, body), handling Content-Length and
 /// chunked transfer encoding. Pure and unit-tested.
 pub fn parse_http_response(raw: &str) -> Result<(u16, String), BackendError> {
-    let (head, body) = raw
-        .split_once("\r\n\r\n")
+    parse_http_response_bytes(raw.as_bytes())
+}
+
+/// Byte-oriented form used by the TLS transport. HTTP framing is byte-based:
+/// a chunk boundary may split a multibyte UTF-8 character, so the response
+/// cannot be validated as one string before transfer decoding.
+fn parse_http_response_bytes(raw: &[u8]) -> Result<(u16, String), BackendError> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| BackendError::Protocol("no header separator".into()))?;
+    // Header parsing only needs ASCII status/field values. Lossy decoding of
+    // unrelated obs-text bytes cannot change digits or header names; the body
+    // itself is decoded strictly after framing below.
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body_bytes = &raw[split + 4..];
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
     let status = status_line
@@ -1323,46 +1337,67 @@ pub fn parse_http_response(raw: &str) -> Result<(u16, String), BackendError> {
                 "cloud response uses both Transfer-Encoding and Content-Length".into(),
             ));
         }
-        dechunk(body)?
+        dechunk_bytes(body_bytes)?
     } else {
         if let Some(declared) = content_length {
-            if body.len() != declared {
+            if body_bytes.len() != declared {
                 return Err(BackendError::Protocol(format!(
                     "cloud response Content-Length mismatch: declared {declared} bytes, got {}",
-                    body.len()
+                    body_bytes.len()
                 )));
             }
         }
-        body.to_string()
+        String::from_utf8(body_bytes.to_vec()).map_err(|_| {
+            BackendError::Protocol("cloud backend response body is not valid UTF-8".to_string())
+        })?
     };
     Ok((status, body))
 }
 
-/// Decode a chunked transfer-encoding body (RFC 7230 §4.1).
-/// Returns Err if a declared chunk size exceeds available bytes — that means
-/// the response was truncated in transit and the data would be silently wrong.
-fn dechunk(body: &str) -> Result<String, BackendError> {
-    let mut out = String::new();
+/// Decode a chunked transfer-encoding body (RFC 7230 §4.1) as bytes. Returns
+/// Err if a declared chunk size exceeds available bytes — that means the
+/// response was truncated in transit and the data would be silently wrong.
+/// Only the reassembled entity is required to be valid UTF-8; individual
+/// chunks may split a multibyte character at their boundary.
+fn dechunk_bytes(body: &[u8]) -> Result<String, BackendError> {
+    let mut out = Vec::new();
     let mut rest = body;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
-        let size =
-            usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0").trim(), 16)
-                .unwrap_or(0);
+    loop {
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Err(BackendError::Protocol(
+                "chunked body missing chunk-size line".into(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| BackendError::Protocol("malformed chunk-size line".to_string()))?;
+        let size_text = size_line.trim().split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BackendError::Protocol("malformed chunk size".to_string()));
+        }
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| BackendError::Protocol("malformed chunk size".to_string()))?;
+        rest = &rest[line_end + 2..];
         if size == 0 {
             break;
         }
         // ADR-107: truncated chunk → protocol error, not silent data loss.
-        if after.len() < size {
+        if rest.len() < size || rest.len() - size < 2 {
             return Err(BackendError::Protocol(format!(
                 "chunked body truncated: declared {size} bytes, got {}",
-                after.len()
+                rest.len()
             )));
         }
-        out.push_str(&after[..size]);
-        // Skip the chunk data and its trailing CRLF.
-        rest = after.get(size + 2..).unwrap_or("");
+        out.extend_from_slice(&rest[..size]);
+        if &rest[size..size + 2] != b"\r\n" {
+            return Err(BackendError::Protocol(
+                "chunk data missing terminating CRLF".to_string(),
+            ));
+        }
+        rest = &rest[size + 2..];
     }
-    Ok(out)
+    String::from_utf8(out).map_err(|_| {
+        BackendError::Protocol("cloud backend response body is not valid UTF-8".to_string())
+    })
 }
 
 /// Resolve the API key for a provider from the environment. The value is
@@ -1454,7 +1489,7 @@ mod transport {
                 body.len()
             );
             let raw = https_exchange(host, request.as_bytes())?;
-            let (status, resp_body) = parse_http_response(&raw)?;
+            let (status, resp_body) = parse_http_response_bytes(&raw)?;
             if !(200..300).contains(&status) {
                 let snippet: String = resp_body.chars().take(200).collect();
                 return Err(http_status_error(
@@ -1569,11 +1604,10 @@ mod transport {
         Ok(stream)
     }
 
-    /// Perform an HTTPS request over TLS, returning the raw response text.
-    fn https_exchange(host: &str, request: &[u8]) -> Result<String, BackendError> {
+    /// Perform an HTTPS request over TLS, returning the raw framed response bytes.
+    fn https_exchange(host: &str, request: &[u8]) -> Result<Vec<u8>, BackendError> {
         let stream = tls_send(host, request)?;
-        let raw = read_capped(stream, MAX_CLOUD_RESPONSE_BYTES)?;
-        Ok(String::from_utf8_lossy(&raw).into_owned())
+        read_capped(stream, MAX_CLOUD_RESPONSE_BYTES)
     }
 }
 
@@ -2483,6 +2517,36 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
+    fn test_parse_http_response_bytes_chunked_multibyte_split() {
+        // Chunk boundaries are byte positions and may split a UTF-8 sequence.
+        // The reassembled entity, not either chunk alone, is the Unicode text.
+        let eacute = "é".as_bytes();
+        assert_eq!(eacute.len(), 2);
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n".to_vec();
+        raw.push(eacute[0]);
+        raw.extend_from_slice(b"\r\n1\r\n");
+        raw.push(eacute[1]);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (status, body) = parse_http_response_bytes(&raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, "é");
+    }
+
+    #[test]
+    fn test_parse_http_response_bytes_invalid_utf8_body_is_protocol_error() {
+        let mut body = br#"{"ok":"#.to_vec();
+        body.push(0xff);
+        body.push(b'}');
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut raw = head.into_bytes();
+        raw.extend_from_slice(&body);
+        match parse_http_response_bytes(&raw) {
+            Err(BackendError::Protocol(m)) => assert!(m.contains("UTF-8"), "{m}"),
+            other => panic!("expected invalid-UTF-8 protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_parse_http_response_status_error() {
         let raw = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}";
         let (status, _) = parse_http_response(raw).unwrap();
@@ -2713,5 +2777,31 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn test_read_capped_over_limit_errors() {
         let data = b"abc";
         assert!(read_capped(&data[..], 2).is_err());
+    }
+    #[test]
+    fn test_emit_sse_lines_rejects_invalid_utf8() {
+        // SSE events are JSON text. A replacement character here would silently
+        // alter streamed content before it reaches the client.
+        let mut line_buf = Vec::new();
+        let mut content = String::new();
+        let mut usage = None;
+        let mut tools = ToolCallAccumulator::default();
+        let mut incoming = b"data: ".to_vec();
+        incoming.push(0xff);
+        incoming.push(b'\n');
+        let err = emit_sse_lines(
+            Provider::OpenAI,
+            &mut line_buf,
+            &incoming,
+            &mut content,
+            &mut |_| {},
+            &mut usage,
+            &mut tools,
+        )
+        .unwrap_err();
+        match err {
+            BackendError::Protocol(m) => assert!(m.contains("UTF-8"), "{m}"),
+            other => panic!("expected invalid-UTF-8 protocol error, got {other}"),
+        }
     }
 }

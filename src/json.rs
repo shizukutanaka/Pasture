@@ -312,6 +312,10 @@ impl Parser<'_> {
                     }
                 }
                 _ => {
+                    if c < 0x20 {
+                        // RFC 8259: control characters in strings must be escaped.
+                        return Err(self.err("unescaped control character in string"));
+                    }
                     // Re-decode this byte as part of a UTF-8 sequence.
                     let start = self.pos - 1;
                     let len = utf8_len(c);
@@ -367,21 +371,65 @@ impl Parser<'_> {
 
     fn parse_number(&mut self) -> Result<JsonValue, ParseError> {
         let start = self.pos;
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() || c == b'-' || c == b'+' || c == b'.' || c == b'e' || c == b'E' {
+        let invalid = |pos| ParseError {
+            pos,
+            msg: "invalid number".to_string(),
+        };
+
+        // RFC 8259 number grammar: [minus] int [frac] [exp]. Rust's
+        // f64::from_str is deliberately not the grammar here: it accepts
+        // leading zeroes and a trailing fraction point, which would silently
+        // rewrite malformed JSON into a valid value.
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err(invalid(start));
+                }
+            }
+            Some(c) if c.is_ascii_digit() => {
+                self.pos += 1;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(invalid(start)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Err(invalid(start));
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| self.err("invalid number"))?;
-        text.parse::<f64>()
-            .map(JsonValue::Number)
-            .map_err(|_| ParseError {
-                pos: start,
-                msg: "invalid number".to_string(),
-            })
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.pos += 1;
+            }
+            if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Err(invalid(start));
+            }
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| invalid(start))?;
+        let n = text.parse::<f64>().map_err(|_| invalid(start))?;
+        if !n.is_finite() {
+            // The representation is f64, so a finite JSON decimal outside that
+            // range cannot round-trip as a number. Reject it rather than
+            // materialising infinity, which downstream sampling validation is
+            // specified to reject anyway.
+            return Err(invalid(start));
+        }
+        Ok(JsonValue::Number(n))
     }
 }
 
@@ -558,5 +606,43 @@ mod tests {
         let n = 50; // comfortably within MAX_DEPTH
         let doc = format!("{}1{}", "[".repeat(n), "]".repeat(n));
         assert!(parse(&doc).is_ok());
+    }
+
+    #[test]
+    fn test_parse_rejects_non_json_number_forms() {
+        // JSON's number grammar is stricter than f64::from_str: leading zeroes
+        // and a trailing fraction point are malformed input, not alternative
+        // spellings of 1. Accepting them silently rewrites bad JSON into a
+        // valid value instead of producing the documented 400.
+        for bad in ["01", "-01", "1.", "1e", "1e+"] {
+            assert!(parse(bad).is_err(), "{bad} must be rejected");
+        }
+        for good in ["0", "-0", "0.5", "1.25", "1e2", "1e+2", "1e-2"] {
+            assert!(parse(good).is_ok(), "{good} must remain valid");
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_non_finite_overflow_number() {
+        // 1e999 is lexically a JSON number, but this implementation's number
+        // type is f64 and SPEC §3.1 rejects non-finite sampling values. It must
+        // be a parse error rather than silently becoming infinity and then
+        // disappearing from sampling forwarding.
+        assert!(parse("1e999").is_err());
+        assert!(parse("-1e999").is_err());
+    }
+
+    #[test]
+    fn test_parse_rejects_unescaped_control_character_in_string() {
+        // JSON requires U+0000..U+001F to be escaped inside strings.
+        assert!(parse(r#""a\nb""#).is_ok(), "escaped newline remains valid");
+        assert!(
+            parse(&format!("\"a{}b\"", '\n')).is_err(),
+            "raw newline must be rejected"
+        );
+        assert!(
+            parse(&format!("\"a{}b\"", '\t')).is_err(),
+            "raw tab must be rejected"
+        );
     }
 }

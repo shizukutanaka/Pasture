@@ -1223,6 +1223,8 @@ fn test_parse_embeddings_string_and_array() {
     assert!(Proxy::parse_embeddings_request(r#"{"model":"m"}"#).is_err());
     assert!(Proxy::parse_embeddings_request(r#"{"input":[1,2]}"#).is_err());
     assert!(Proxy::parse_embeddings_request(r#"{"input":[]}"#).is_err());
+    assert!(Proxy::parse_embeddings_request(r#"{"input":""}"#).is_err());
+    assert!(Proxy::parse_embeddings_request(r#"{"input":["a",""]}"#).is_err());
 }
 
 #[test]
@@ -5491,6 +5493,78 @@ fn test_wrong_method_returns_allow_header() {
         "expected 405 response: {resp}"
     );
     assert!(resp.contains("Allow:"), "missing Allow header: {resp}");
+}
+
+#[test]
+fn test_endpoint_prefix_lookalikes_are_404() {
+    // SPEC §3.5 promises 404 for an unknown path. Prefix matching must not
+    // turn a typo such as /v1/chat/completions-bogus into a real, costly
+    // completion, nor expose lookalike monitoring/health paths.
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        http_post("/v1/chat/completions-bogus", body),
+    );
+    assert_eq!(status, 404);
+
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /v1/stats-bogus HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 404);
+
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /healthextra HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn test_endpoint_query_and_trailing_slash_still_route() {
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /health?probe=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /health/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn test_invalid_utf8_body_is_400_not_silently_rewritten() {
+    // JSON text is Unicode. Replacing an invalid byte with U+FFFD changes the
+    // prompt before routing/backend dispatch, so the wire layer must reject it.
+    let mut body = br#"{"messages":[{"role":"user","content":"hi"#.to_vec();
+    body.push(0xff);
+    body.extend_from_slice(br#""}]}"#);
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut raw = head.into_bytes();
+    raw.extend_from_slice(&body);
+
+    use std::net::Shutdown;
+    let p = proxy_with(true, false, 100, "unused");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = std::thread::spawn(move || {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(&raw).unwrap();
+        c.shutdown(Shutdown::Write).ok();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        resp
+    });
+    let (mut server, _) = listener.accept().unwrap();
+    p.handle_connection(&mut server).unwrap();
+    drop(server);
+    let resp = client.join().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
 }
 
 #[test]

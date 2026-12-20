@@ -317,10 +317,49 @@ pub struct EmbeddingsResponse {
     pub prompt_tokens: u64,
 }
 
-/// Extract a `Vec<f64>` from a JSON array of numbers (non-numbers dropped).
-fn json_f64_vec(v: &JsonValue) -> Option<Vec<f64>> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(JsonValue::as_f64).collect())
+/// Extract a `Vec<f64>` from a JSON array of numbers. Every item must be a
+/// finite number: silently dropping a bad item would shift every following
+/// dimension and change the embedding that cache/difficulty similarity uses.
+fn json_f64_vec(v: &JsonValue) -> Result<Vec<f64>, BackendError> {
+    let arr = v.as_array().ok_or_else(|| {
+        BackendError::Protocol("malformed embedding vector: not an array".to_string())
+    })?;
+    if arr.is_empty() {
+        return Err(BackendError::Protocol(
+            "malformed embedding vector: empty".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item.as_f64() {
+            Some(n) if n.is_finite() => out.push(n),
+            _ => {
+                return Err(BackendError::Protocol(
+                    "malformed embedding vector: non-numeric item".to_string(),
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Embeddings responses are positional. The backend must return exactly one
+/// vector per input; a short response cannot be zipped back onto the input
+/// list without shifting or dropping the caller's items.
+fn validate_embedding_vectors(
+    vectors: Vec<Vec<f64>>,
+    expected_count: usize,
+) -> Result<Vec<Vec<f64>>, BackendError> {
+    if vectors.is_empty() {
+        return Err(BackendError::Protocol("empty embeddings".to_string()));
+    }
+    if vectors.len() != expected_count {
+        return Err(BackendError::Protocol(format!(
+            "embedding count mismatch: got {}, expected {expected_count}",
+            vectors.len()
+        )));
+    }
+    Ok(vectors)
 }
 
 /// Map an OpenAI-compatible chat path to its sibling embeddings path
@@ -737,16 +776,15 @@ impl Backend for OllamaBackend {
         let body = embeddings_body(&self.model, inputs);
         let resp = http_post(&self.host, self.port, "/api/embed", &body, self.timeout)?;
         let v = parse(&resp).map_err(|e| BackendError::Protocol(e.to_string()))?;
-        let vectors: Vec<Vec<f64>> = v
+        let raw_vectors = v
             .get("embeddings")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| BackendError::Protocol("missing embeddings".to_string()))?
-            .iter()
-            .filter_map(json_f64_vec)
-            .collect();
-        if vectors.is_empty() {
-            return Err(BackendError::Protocol("empty embeddings".to_string()));
+            .ok_or_else(|| BackendError::Protocol("missing embeddings".to_string()))?;
+        let mut vectors = Vec::with_capacity(raw_vectors.len());
+        for item in raw_vectors {
+            vectors.push(json_f64_vec(item)?);
         }
+        let vectors = validate_embedding_vectors(vectors, inputs.len())?;
         let prompt_tokens = inputs
             .iter()
             .map(|s| crate::routing::estimate_tokens(s) as u64)
@@ -947,16 +985,18 @@ impl Backend for OpenAiCompatBackend {
                 .unwrap_or("unknown error");
             return Err(BackendError::Protocol(format!("server error: {msg}")));
         }
-        let vectors: Vec<Vec<f64>> = v
+        let data = v
             .get("data")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| BackendError::Protocol("missing data[]".to_string()))?
-            .iter()
-            .filter_map(|d| d.get("embedding").and_then(json_f64_vec))
-            .collect();
-        if vectors.is_empty() {
-            return Err(BackendError::Protocol("empty embeddings".to_string()));
+            .ok_or_else(|| BackendError::Protocol("missing data[]".to_string()))?;
+        let mut vectors = Vec::with_capacity(data.len());
+        for entry in data {
+            let embedding = entry
+                .get("embedding")
+                .ok_or_else(|| BackendError::Protocol("missing embedding in data[]".to_string()))?;
+            vectors.push(json_f64_vec(embedding)?);
         }
+        let vectors = validate_embedding_vectors(vectors, inputs.len())?;
         let prompt_tokens = inputs
             .iter()
             .map(|s| crate::routing::estimate_tokens(s) as u64)
@@ -1033,7 +1073,9 @@ fn http_post(
     let stream = send_json_post(host, port, path, body, timeout)?;
     let raw = read_capped(stream, MAX_LOCAL_RESPONSE_BYTES)?;
     let body = parse_local_response_body(&raw)?;
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    String::from_utf8(body).map_err(|_| {
+        BackendError::Protocol("local backend response body is not valid UTF-8".to_string())
+    })
 }
 
 /// Parse the body of a buffered local-backend HTTP response according to its
@@ -1288,23 +1330,27 @@ fn read_streaming_response<R: Read>(
             }
         }
         if should_emit_lines {
-            emit_lines(&mut buf, on_line);
+            emit_lines(&mut buf, on_line)?;
         }
     }
     // Flush any trailing partial line (no newline at stream end).
     if header_done && !buf.is_empty() {
-        on_line(&String::from_utf8_lossy(&buf));
+        let text = std::str::from_utf8(&buf)
+            .map_err(|_| BackendError::Protocol("stream line is not valid UTF-8".to_string()))?;
+        on_line(text);
     }
     Ok(())
 }
 
 /// Emit and remove every complete `\n`-terminated line from `buf`.
-fn emit_lines(buf: &mut Vec<u8>, on_line: &mut dyn FnMut(&str)) {
+fn emit_lines(buf: &mut Vec<u8>, on_line: &mut dyn FnMut(&str)) -> Result<(), BackendError> {
     while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = buf.drain(..=nl).collect();
-        let text = String::from_utf8_lossy(&line);
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| BackendError::Protocol("stream line is not valid UTF-8".to_string()))?;
         on_line(text.trim_end_matches(['\r', '\n']));
     }
+    Ok(())
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1614,7 +1660,7 @@ mod tests {
     fn test_emit_lines_splits_and_keeps_remainder() {
         let mut buf = b"a\nb\npartial".to_vec();
         let mut lines: Vec<String> = Vec::new();
-        emit_lines(&mut buf, &mut |l| lines.push(l.to_string()));
+        emit_lines(&mut buf, &mut |l| lines.push(l.to_string())).unwrap();
         assert_eq!(lines, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(buf, b"partial");
     }
@@ -1649,15 +1695,19 @@ mod tests {
         }
     }
 
-    fn spawn_raw_response(response: String) -> u16 {
+    fn spawn_raw_response_bytes(response: Vec<u8>) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             read_http_request(&mut sock);
-            std::io::Write::write_all(&mut sock, response.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut sock, &response).unwrap();
         });
         port
+    }
+
+    fn spawn_raw_response(response: String) -> u16 {
+        spawn_raw_response_bytes(response.into_bytes())
     }
 
     fn ollama_response_payload() -> &'static str {
@@ -1668,6 +1718,44 @@ mod tests {
         let port = spawn_raw_response(response);
         let backend = OllamaBackend::new("127.0.0.1", port, "m", std::time::Duration::from_secs(2));
         backend.complete(&req())
+    }
+
+    #[test]
+    fn test_ollama_nonstream_invalid_utf8_body_is_protocol_error() {
+        // Backend JSON is Unicode text. Replacing an invalid byte with U+FFFD
+        // would silently change the model answer before it reaches the client.
+        let mut payload = br#"{"message":{"content":"hi"#.to_vec();
+        payload.push(0xff);
+        payload.extend_from_slice(br#"","done":true}}"#);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let mut response = head.into_bytes();
+        response.extend_from_slice(&payload);
+        let port = spawn_raw_response_bytes(response);
+        let backend = OllamaBackend::new("127.0.0.1", port, "m", std::time::Duration::from_secs(2));
+        match backend.complete(&req()) {
+            Err(BackendError::Protocol(m)) => assert!(m.contains("UTF-8"), "{m}"),
+            other => panic!("expected invalid-UTF-8 protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ollama_stream_invalid_utf8_line_is_protocol_error() {
+        let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        response.extend_from_slice(br#"{"message":{"content":"hi"#);
+        response.push(0xff);
+        response.extend_from_slice(
+            br#"","done":false}}
+{"done":true}
+"#,
+        );
+        let mut lines = 0usize;
+        match read_streaming_response(&response[..], &mut |_| lines += 1) {
+            Err(BackendError::Protocol(m)) => assert!(m.contains("UTF-8"), "{m}"),
+            other => panic!("expected invalid-UTF-8 protocol error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1818,6 +1906,68 @@ mod tests {
             resp.completion_tokens > 0,
             "completion tokens must not be zero"
         );
+    }
+
+    fn embedding_inputs() -> Vec<String> {
+        vec!["alpha".to_string(), "beta".to_string()]
+    }
+
+    #[test]
+    fn test_openai_compat_malformed_embedding_vector_is_protocol_error() {
+        // A non-numeric array item is not a missing dimension. Dropping it
+        // silently changes the vector used for cache/difficulty similarity.
+        let payload = r#"{"data":[{"embedding":[0.1,0.2]},{"embedding":[0.3,"bad",0.4]}]}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ));
+        let backend = OpenAiCompatBackend::new(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            "m",
+            std::time::Duration::from_secs(2),
+        );
+        match backend.embeddings(&embedding_inputs()) {
+            Err(BackendError::Protocol(m)) => assert!(m.contains("malformed embedding"), "{m}"),
+            other => panic!("expected malformed-vector protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_openai_compat_embedding_count_mismatch_is_protocol_error() {
+        // Embeddings are positional: a sparse/short response must not be
+        // zipped back onto the input list as if item N belonged to input N.
+        let payload = r#"{"data":[{"embedding":[0.1,0.2]}]}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ));
+        let backend = OpenAiCompatBackend::new(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            "m",
+            std::time::Duration::from_secs(2),
+        );
+        match backend.embeddings(&embedding_inputs()) {
+            Err(BackendError::Protocol(m)) => assert!(m.contains("count mismatch"), "{m}"),
+            other => panic!("expected count-mismatch protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ollama_malformed_embedding_vector_is_protocol_error() {
+        let payload = r#"{"embeddings":[[0.1,0.2],[null,0.4]]}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ));
+        let backend = OllamaBackend::new("127.0.0.1", port, "m", std::time::Duration::from_secs(2));
+        match backend.embeddings(&embedding_inputs()) {
+            Err(BackendError::Protocol(m)) => assert!(m.contains("malformed embedding"), "{m}"),
+            other => panic!("expected malformed-vector protocol error, got {other:?}"),
+        }
     }
 
     #[test]

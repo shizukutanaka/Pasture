@@ -704,10 +704,23 @@ pub(crate) fn read_request(
         body_bytes
     };
 
+    let body = match String::from_utf8(body_bytes) {
+        Ok(body) => body,
+        Err(_) => {
+            // JSON request bodies are Unicode text. Lossy conversion would
+            // replace bytes with U+FFFD and silently change the prompt that is
+            // routed and billed, so malformed UTF-8 is a wire-level 400.
+            return Ok(ReadOutcome::BadRequest {
+                head: head(),
+                message: "request body is not valid UTF-8",
+            });
+        }
+    };
+
     Ok(ReadOutcome::Request {
         method,
         path,
-        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+        body,
         auth,
         origin,
         host,
