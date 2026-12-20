@@ -344,6 +344,18 @@ pub fn env_warnings() -> Vec<String> {
     out
 }
 
+/// Parse a boolean environment override. Presence with an empty value keeps the
+/// historical "flag is set" meaning (`PASTURE_X=`), while explicit false
+/// spellings are real values so an env var can override a true config-file
+/// setting, as SPEC §8's precedence promises.
+fn parse_env_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 impl Config {
     /// Apply `key = value` lines from a config file body onto the defaults.
     /// Unknown keys are ignored; blank lines and `#` comments are skipped.
@@ -446,16 +458,13 @@ impl Config {
             self.cost_log_path = v;
         }
         if let Ok(v) = std::env::var("PASTURE_ALLOW_SENSITIVE_CLOUD") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.allow_sensitive_cloud = true,
-                "0" | "false" | "no" => self.allow_sensitive_cloud = false,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.allow_sensitive_cloud = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_CASCADE") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.cascade = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.cascade = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_CACHE") {
@@ -479,9 +488,8 @@ impl Config {
             }
         }
         if let Ok(v) = std::env::var("PASTURE_LOCAL_ONLY") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.local_only = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.local_only = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_LOCAL_FAST_MODEL") {
@@ -493,9 +501,8 @@ impl Config {
             }
         }
         if let Ok(v) = std::env::var("PASTURE_INJECT_CONTEXT") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.inject_context = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.inject_context = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_AUTH_TOKEN") {
@@ -595,33 +602,28 @@ impl Config {
             }
         }
         if let Ok(v) = std::env::var("PASTURE_STRUCTURED_LOCAL") {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.structured_local = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.structured_local = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_CACHE_CONTROL") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.cache_control = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.cache_control = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_PSEUDONYMIZE") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.pseudonymize = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.pseudonymize = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_OUTPUT_PII_SCAN") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.output_pii_scan = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.output_pii_scan = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_INPUT_PII_SCAN") {
-            match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "" => self.input_pii_scan = true,
-                _ => {}
+            if let Some(b) = parse_env_bool(&v) {
+                self.input_pii_scan = b;
             }
         }
         if let Ok(v) = std::env::var("PASTURE_DECISION_LOG") {
@@ -658,9 +660,9 @@ impl Config {
             "local_openai_url" => self.local_openai_url = val.to_string(),
             "cloud_provider" => self.cloud_provider = val.to_string(),
             "cloud_model" => self.cloud_model = val.to_string(),
-            "cost_log_path" => self.cost_log_path = val.to_string(),
+            "cost_log" | "cost_log_path" => self.cost_log_path = val.to_string(),
             "cascade" => self.cascade = matches!(val, "1" | "true" | "yes"),
-            "cache_size" => {
+            "cache" | "cache_size" => {
                 if let Ok(n) = val.parse::<usize>() {
                     self.cache_size = n;
                 }
@@ -670,7 +672,7 @@ impl Config {
                     self.threshold = Some(n);
                 }
             }
-            "cascade_logprob_threshold" => {
+            "cascade_logprob" | "cascade_logprob_threshold" => {
                 if let Some(n) = parse_finite_f64(val) {
                     self.cascade_logprob_threshold = n;
                 }
@@ -710,7 +712,7 @@ impl Config {
             "allow_sensitive_cloud" => {
                 self.allow_sensitive_cloud = matches!(val, "1" | "true" | "yes")
             }
-            "cache_ttl_secs" => {
+            "cache_ttl" | "cache_ttl_secs" => {
                 if let Ok(n) = val.parse() {
                     self.cache_ttl_secs = n;
                 }
@@ -720,17 +722,17 @@ impl Config {
                     self.local_timeout_secs = n;
                 }
             }
-            "semantic_cache_size" => {
+            "semantic_cache" | "semantic_cache_size" => {
                 if let Ok(n) = val.parse::<usize>() {
                     self.semantic_cache_size = n;
                 }
             }
-            "semantic_cache_threshold" => {
+            "semantic_threshold" | "semantic_cache_threshold" => {
                 if let Some(f) = parse_unit_interval_f64(val) {
                     self.semantic_cache_threshold = f;
                 }
             }
-            "semantic_cache_min_lexical" => {
+            "semantic_min_lexical" | "semantic_cache_min_lexical" => {
                 if let Some(f) = parse_unit_interval_f64(val) {
                     self.semantic_cache_min_lexical = f;
                 }
@@ -779,6 +781,15 @@ impl Config {
             }
             "pseudonymize" => {
                 self.pseudonymize = matches!(val, "1" | "true" | "yes");
+            }
+            "structured_local" => self.structured_local = matches!(val, "1" | "true" | "yes"),
+            "output_pii_scan" => self.output_pii_scan = matches!(val, "1" | "true" | "yes"),
+            "input_pii_scan" => self.input_pii_scan = matches!(val, "1" | "true" | "yes"),
+            "decision_log" => self.decision_log = val.to_string(),
+            "health_cooldown_secs" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    self.health_cooldown_secs = n;
+                }
             }
             "otel_log" => self.otel_log = val.to_string(),
             "cloud_fallback_provider" => self.cloud_fallback_provider = val.to_string(),
@@ -1140,6 +1151,39 @@ update the `Version:` line. Header was:\n{header}"
         let cfg = Config::from_str_with_defaults(body);
         assert_eq!(cfg.local_model, "qwen3");
         assert_eq!(cfg.ollama_port, 9999);
+    }
+
+    #[test]
+    fn test_config_file_documented_env_style_keys_apply() {
+        // README/SPEC define the file key as the lower-case PASTURE_* name with
+        // the prefix dropped. These are not aliases for user convenience; they
+        // are the documented spellings. The historical struct-field spellings
+        // remain accepted for compatibility, but must not be the only ones.
+        let cfg = Config::from_str_with_defaults(
+            "cache = 17\ncost_log = canonical-cost.jsonl\ncascade_logprob = -2.5\nsemantic_cache = 9\nsemantic_threshold = 0.5\nsemantic_min_lexical = 0.4\ncache_ttl = 33\n",
+        );
+        assert_eq!(cfg.cache_size, 17);
+        assert_eq!(cfg.cost_log_path, "canonical-cost.jsonl");
+        assert_eq!(cfg.cascade_logprob_threshold, -2.5);
+        assert_eq!(cfg.semantic_cache_size, 9);
+        assert_eq!(cfg.semantic_cache_threshold, 0.5);
+        assert_eq!(cfg.semantic_cache_min_lexical, 0.4);
+        assert_eq!(cfg.cache_ttl_secs, 33);
+    }
+
+    #[test]
+    fn test_config_file_late_feature_keys_apply() {
+        // Features added after the original config parser must not be env-only:
+        // the configuration contract says every setting can be written in the
+        // file, and the file is the only durable place some deployments set it.
+        let cfg = Config::from_str_with_defaults(
+            "structured_local = true\noutput_pii_scan = true\ninput_pii_scan = true\ndecision_log = decisions.jsonl\nhealth_cooldown_secs = 7\n",
+        );
+        assert!(cfg.structured_local);
+        assert!(cfg.output_pii_scan);
+        assert!(cfg.input_pii_scan);
+        assert_eq!(cfg.decision_log, "decisions.jsonl");
+        assert_eq!(cfg.health_cooldown_secs, 7);
     }
 
     #[test]

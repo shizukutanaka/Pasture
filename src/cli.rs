@@ -1857,12 +1857,11 @@ fn run_label(config: &Config, rest: &[String]) -> i32 {
             break;
         };
         match answer.trim().to_ascii_lowercase().as_str() {
-            "y" => {
-                let _ = writeln!(out, "{{\"logprob\":{lp},\"correct\":true}}");
-                written += 1;
-            }
-            "n" => {
-                let _ = writeln!(out, "{{\"logprob\":{lp},\"correct\":false}}");
+            ans @ ("y" | "n") => {
+                if let Err(e) = append_label_row(&mut out, lp, ans == "y") {
+                    eprintln!("cannot write {out_path}: {e}");
+                    return 1;
+                }
                 written += 1;
             }
             "q" => break,
@@ -1886,6 +1885,17 @@ to an OpenAI-compatible server that reports them (LM Studio, llama.cpp, vLLM)."
         println!("Next: pasture calibrate --auroc --labels {out_path}");
     }
     0
+}
+
+/// Append one interactive correctness label as JSONL, propagating writer
+/// failure. The command spends a backend call and a human judgement on each
+/// row; claiming success after a failed write would lose that work silently.
+fn append_label_row(
+    out: &mut impl std::io::Write,
+    logprob: f64,
+    correct: bool,
+) -> std::io::Result<()> {
+    writeln!(out, "{{\"logprob\":{logprob},\"correct\":{correct}}}")
 }
 
 fn run_calibrate_auroc(lang: crate::i18n::Lang, rest: &[String]) -> i32 {
@@ -2594,6 +2604,22 @@ start with [!!]; `doctor.problems` tells the user to look for [!!]",
             1,
             "serve must refuse an occupied port rather than claiming success"
         );
+    }
+
+    #[test]
+    fn test_append_label_row_propagates_write_failure() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = FailingWriter;
+        let err = append_label_row(&mut w, -0.2, true).unwrap_err();
+        assert!(err.to_string().contains("disk full"), "{err}");
     }
 
     #[test]

@@ -23,6 +23,11 @@ pub enum Provider {
     Gemini,
 }
 
+/// Provider response text, optional tool calls, and optional reported usage.
+/// `None` usage means the backend omitted that count, so the caller may use
+/// its deterministic estimate; a reported zero remains authoritative.
+type ParsedCloudCompletion = (String, Option<String>, Option<u64>, Option<u64>);
+
 impl Provider {
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
@@ -434,10 +439,27 @@ impl Provider {
     /// Extract (content, tool_calls, prompt_tokens, completion_tokens) from a
     /// success body. `tool_calls` is the raw JSON array string when the model
     /// chose to call a tool (ADR-177); `None` for an ordinary text completion.
+    /// This long-standing crate-public form reports absent usage
+    /// as zero; internal backends use `parse_response_usage` so they can tell
+    /// absence apart from an authoritative zero and apply their documented
+    /// estimate fallback.
     pub fn parse_response(
         self,
         body: &str,
     ) -> Result<(String, Option<String>, u64, u64), BackendError> {
+        let (content, tool_calls, prompt, completion) = self.parse_response_usage(body)?;
+        Ok((
+            content,
+            tool_calls,
+            prompt.unwrap_or(0),
+            completion.unwrap_or(0),
+        ))
+    }
+
+    pub(crate) fn parse_response_usage(
+        self,
+        body: &str,
+    ) -> Result<ParsedCloudCompletion, BackendError> {
         let v = parse(body).map_err(|e| BackendError::Protocol(e.to_string()))?;
         // Surface server-reported errors (e.g. LM Studio returns an error object
         // with a 500 when the model id does not match a loaded model).
@@ -474,7 +496,7 @@ impl Provider {
                         "missing choices[0].message.content and tool_calls".into(),
                     ));
                 }
-                let (p, c) = usage(&v, "prompt_tokens", "completion_tokens");
+                let (p, c) = usage_optional(&v, "prompt_tokens", "completion_tokens");
                 Ok((content, tool_calls, p, c))
             }
             Provider::Anthropic => {
@@ -524,8 +546,8 @@ impl Provider {
                     ));
                 }
                 // ADR-254: cached prompt tokens live in separate fields.
-                let p = anthropic_prompt_tokens(v.get("usage"));
-                let (_, c) = usage(&v, "input_tokens", "output_tokens");
+                let p = anthropic_prompt_tokens_optional(v.get("usage"));
+                let (_, c) = usage_optional(&v, "input_tokens", "output_tokens");
                 Ok((content, tool_calls, p, c))
             }
             Provider::Gemini => {
@@ -580,11 +602,11 @@ impl Provider {
                 let p = um
                     .and_then(|u| u.get("promptTokenCount"))
                     .and_then(JsonValue::as_f64)
-                    .unwrap_or(0.0) as u64;
+                    .map(|n| n as u64);
                 let c = um
                     .and_then(|u| u.get("candidatesTokenCount"))
                     .and_then(JsonValue::as_f64)
-                    .unwrap_or(0.0) as u64;
+                    .map(|n| n as u64);
                 Ok((content, tool_calls, p, c))
             }
         }
@@ -1221,28 +1243,36 @@ fn translate_tools_to_anthropic(tools: &JsonValue) -> String {
 /// tokens, so the true count is exactly what it needs. Their differing *prices*
 /// (cache writes cost more than base input, cache reads far less) are not
 /// modelled by the current flat per-1M rate — see the ADR for that follow-up.
-pub(crate) fn anthropic_prompt_tokens(u: Option<&JsonValue>) -> u64 {
-    [
+fn anthropic_prompt_tokens_optional(u: Option<&JsonValue>) -> Option<u64> {
+    let values: Vec<u64> = [
         "input_tokens",
         "cache_creation_input_tokens",
         "cache_read_input_tokens",
     ]
     .iter()
     .filter_map(|k| u.and_then(|x| x.get(k)).and_then(json_u64))
-    .sum()
+    .collect();
+    (!values.is_empty()).then(|| values.iter().sum())
+}
+
+pub(crate) fn anthropic_prompt_tokens(u: Option<&JsonValue>) -> u64 {
+    anthropic_prompt_tokens_optional(u).unwrap_or(0)
+}
+
+fn usage_optional(v: &JsonValue, pk: &str, ck: &str) -> (Option<u64>, Option<u64>) {
+    let u = v.get("usage");
+    let get = |key: &str| {
+        u.and_then(|x| x.get(key)).and_then(|n| match n {
+            JsonValue::Number(f) => Some(*f as u64),
+            _ => None,
+        })
+    };
+    (get(pk), get(ck))
 }
 
 fn usage(v: &JsonValue, pk: &str, ck: &str) -> (u64, u64) {
-    let u = v.get("usage");
-    let get = |key: &str| {
-        u.and_then(|x| x.get(key))
-            .and_then(|n| match n {
-                JsonValue::Number(f) => Some(*f as u64),
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
-    (get(pk), get(ck))
+    let (p, c) = usage_optional(v, pk, ck);
+    (p.unwrap_or(0), c.unwrap_or(0))
 }
 
 /// Parse a raw HTTP response into (status, body), handling Content-Length and
@@ -1432,8 +1462,15 @@ mod transport {
                     format!("HTTP {status}: {snippet}"),
                 ));
             }
-            let (content, tool_calls, prompt_tokens, completion_tokens) =
-                self.provider.parse_response(&resp_body)?;
+            let (content, tool_calls, reported_prompt, reported_completion) =
+                self.provider.parse_response_usage(&resp_body)?;
+            let (prompt_tokens, completion_tokens) = crate::backend::usage_or_estimate(
+                req,
+                &content,
+                tool_calls.as_deref(),
+                reported_prompt,
+                reported_completion,
+            );
             Ok(CompletionResponse {
                 content,
                 model: self.model.clone(),
@@ -1828,6 +1865,16 @@ mod tests {
         assert_eq!(c, "hello");
         assert_eq!(tc, None);
         assert_eq!((p, comp), (5, 3));
+    }
+
+    #[test]
+    fn test_parse_openai_response_missing_usage_is_absent_not_zero() {
+        // Absence and a measured zero must remain distinguishable: absence
+        // falls back to the deterministic estimate, while a reported zero is
+        // authoritative and must not be overwritten.
+        let body = r#"{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#;
+        let (_c, _tc, p, comp) = Provider::OpenAI.parse_response_usage(body).unwrap();
+        assert_eq!((p, comp), (None, None));
     }
 
     #[test]
