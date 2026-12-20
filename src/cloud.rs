@@ -972,7 +972,7 @@ pub fn read_sse_body<R: std::io::Read>(
         on_delta,
         &mut stream_usage,
         &mut tool_acc,
-    );
+    )?;
     loop {
         let n = reader
             .read(&mut chunk)
@@ -994,7 +994,7 @@ pub fn read_sse_body<R: std::io::Read>(
             on_delta,
             &mut stream_usage,
             &mut tool_acc,
-        );
+        )?;
     }
     let tool_calls = tool_acc.finish();
     // A pure tool-call stream has empty content but a tool_calls array, so the
@@ -1022,12 +1022,13 @@ fn emit_sse_lines(
     on_delta: &mut dyn FnMut(&str),
     stream_usage: &mut Option<(u64, u64)>,
     tool_acc: &mut ToolCallAccumulator,
-) -> bool {
+) -> Result<bool, BackendError> {
     let mut saw_done = false;
     line_buf.extend_from_slice(incoming);
     while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
         let line: Vec<u8> = line_buf.drain(..=pos).collect();
-        let s = String::from_utf8_lossy(&line);
+        let s = std::str::from_utf8(&line)
+            .map_err(|_| BackendError::Protocol("stream line is not valid UTF-8".to_string()))?;
         match provider.parse_stream_line(s.trim()) {
             Some(OpenAiStreamEvent::Delta(d)) => {
                 content.push_str(&d);
@@ -1047,7 +1048,7 @@ fn emit_sse_lines(
             _ => {}
         }
     }
-    saw_done
+    Ok(saw_done)
 }
 
 fn find_crlf2(buf: &[u8]) -> Option<usize> {
@@ -1573,7 +1574,9 @@ mod transport {
     fn https_exchange(host: &str, request: &[u8]) -> Result<String, BackendError> {
         let stream = tls_send(host, request)?;
         let raw = read_capped(stream, MAX_CLOUD_RESPONSE_BYTES)?;
-        Ok(String::from_utf8_lossy(&raw).into_owned())
+        String::from_utf8(raw).map_err(|_| {
+            BackendError::Protocol("cloud backend response is not valid UTF-8".to_string())
+        })
     }
 }
 
@@ -2713,5 +2716,31 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn test_read_capped_over_limit_errors() {
         let data = b"abc";
         assert!(read_capped(&data[..], 2).is_err());
+    }
+    #[test]
+    fn test_emit_sse_lines_rejects_invalid_utf8() {
+        // SSE events are JSON text. A replacement character here would silently
+        // alter streamed content before it reaches the client.
+        let mut line_buf = Vec::new();
+        let mut content = String::new();
+        let mut usage = None;
+        let mut tools = ToolCallAccumulator::default();
+        let mut incoming = b"data: ".to_vec();
+        incoming.push(0xff);
+        incoming.push(b'\n');
+        let err = emit_sse_lines(
+            Provider::OpenAI,
+            &mut line_buf,
+            &incoming,
+            &mut content,
+            &mut |_| {},
+            &mut usage,
+            &mut tools,
+        )
+        .unwrap_err();
+        match err {
+            BackendError::Protocol(m) => assert!(m.contains("UTF-8"), "{m}"),
+            other => panic!("expected invalid-UTF-8 protocol error, got {other}"),
+        }
     }
 }
