@@ -3260,6 +3260,13 @@ impl Proxy {
         if inputs.is_empty() {
             return Err(ProxyError::BadRequest("empty 'input'".to_string()));
         }
+        if inputs.iter().any(|input| input.is_empty()) {
+            // An empty string has no embedding in the OpenAI contract. Sending
+            // it anyway makes the backend's item count/ordering ambiguous.
+            return Err(ProxyError::BadRequest(
+                "'input' strings must not be empty".to_string(),
+            ));
+        }
         Ok(inputs)
     }
 

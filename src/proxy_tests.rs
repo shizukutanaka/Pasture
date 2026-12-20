@@ -1223,6 +1223,8 @@ fn test_parse_embeddings_string_and_array() {
     assert!(Proxy::parse_embeddings_request(r#"{"model":"m"}"#).is_err());
     assert!(Proxy::parse_embeddings_request(r#"{"input":[1,2]}"#).is_err());
     assert!(Proxy::parse_embeddings_request(r#"{"input":[]}"#).is_err());
+    assert!(Proxy::parse_embeddings_request(r#"{"input":""}"#).is_err());
+    assert!(Proxy::parse_embeddings_request(r#"{"input":["a",""]}"#).is_err());
 }
 
 #[test]
