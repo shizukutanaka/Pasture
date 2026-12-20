@@ -317,6 +317,34 @@ pub struct Proxy {
     cache_ttl_secs: u64,
 }
 
+/// Match an exact endpoint path after stripping the query string and tolerating
+/// trailing slash(es). Prefix matching is never correct for a fixed endpoint:
+/// `/v1/chat/completions-typo` is an unknown path, not a completion request.
+fn endpoint_path(path: &str, endpoint: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    let p = if p.len() > 1 {
+        p.trim_end_matches('/')
+    } else {
+        p
+    };
+    p == endpoint
+}
+
+/// Match an endpoint namespace boundary: either the collection itself or a
+/// child below it (`/v1/models` / `/v1/models/id`), never a same-prefix name
+/// such as `/v1/models-extra`.
+fn endpoint_prefix(path: &str, endpoint: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    let p = if p.len() > 1 {
+        p.trim_end_matches('/')
+    } else {
+        p
+    };
+    p == endpoint
+        || p.strip_prefix(endpoint)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Base backoff (doubled each attempt) for cloud retries (IMP-9).
 const CLOUD_RETRY_BASE_MS: u64 = 200;
 
@@ -723,25 +751,26 @@ impl Proxy {
     /// Return the `Allow:` header value for a known route so the caller can
     /// send 405 Method Not Allowed. Returns `None` for unknown paths (→ 404).
     fn route_allowed_methods(path: &str) -> Option<&'static str> {
-        if path.starts_with("/v1/chat/completions")
-            || path.starts_with("/v1/responses")
-            || path.starts_with("/v1/messages")
-            || path.starts_with("/v1/completions")
-            || path.starts_with("/v1/embeddings")
-            || path.starts_with("/v1/moderations")
+        if endpoint_path(path, "/v1/chat/completions")
+            || endpoint_path(path, "/v1/responses")
+            || endpoint_path(path, "/v1/messages")
+            || endpoint_path(path, "/v1/completions")
+            || endpoint_path(path, "/v1/embeddings")
+            || endpoint_path(path, "/v1/moderations")
+            || endpoint_path(path, "/v1/route")
             // Recognised but not implemented; allow POST so the 405 vs 501 distinction is correct.
-            || path.starts_with("/v1/audio")
-            || path.starts_with("/v1/images")
+            || endpoint_prefix(path, "/v1/audio")
+            || endpoint_prefix(path, "/v1/images")
         {
             Some("POST, OPTIONS")
-        } else if path.starts_with("/v1/stats")
-            || path.starts_with("/v1/history")
-            || path.starts_with("/metrics")
-            || path.starts_with("/v1/models")
-            || path.starts_with("/v1/engines")
+        } else if endpoint_path(path, "/v1/stats")
+            || endpoint_path(path, "/v1/history")
+            || endpoint_path(path, "/metrics")
+            || endpoint_prefix(path, "/v1/models")
+            || endpoint_prefix(path, "/v1/engines")
         {
             Some("GET, HEAD, OPTIONS")
-        } else if path.starts_with("/health") || path == "/dashboard" || path == "/" {
+        } else if endpoint_path(path, "/health") || path == "/dashboard" || path == "/" {
             // `/health` plus the embedded dashboard (IMP-36): GET-only. The
             // dashboard match is exact — the caller passes the query-stripped
             // path, and "/" must not match every route.
@@ -784,7 +813,7 @@ impl Proxy {
         path: &str,
         auth: Option<&str>,
     ) -> Option<(u16, &'static str, &'static str, Option<u64>)> {
-        if path.starts_with("/health") {
+        if endpoint_path(path, "/health") {
             return None;
         }
         // The dashboard HTML shell (IMP-36) is auth-exempt like /health: a
@@ -818,9 +847,9 @@ impl Proxy {
         // of a tight inference budget — e.g. 40% of PASTURE_RATE_LIMIT=10. /metrics is
         // also outside the /v1/* namespace the limiter documents itself as covering.
         // Auth is still enforced above for both endpoints.
-        if path.starts_with("/metrics")
-            || path.starts_with("/v1/stats")
-            || path.starts_with("/v1/history")
+        if endpoint_path(path, "/metrics")
+            || endpoint_path(path, "/v1/stats")
+            || endpoint_path(path, "/v1/history")
         {
             return None;
         }
@@ -3572,6 +3601,10 @@ impl Proxy {
             // Dispatch HEAD as GET (ADR-280). Shadowed *after* the macros so
             // access_log! still records the method the client actually sent.
             let method: &str = if head_only { "GET" } else { &method };
+            // Dispatch on the queryless path. Query strings and trailing slashes
+            // are tolerated, but endpoint names are exact: a same-prefix typo is
+            // an unknown path (404), not a routed inference request.
+            let dispatch_path = norm_path;
             // Auth + rate-limit gating (IMP-15); /health is exempt. A 429 carries
             // a Retry-After header (RFC 7231 §7.1.3) so clients back off precisely.
             if let Some((status, msg, kind, retry_after)) = self.check_gate(&path, auth.as_deref())
@@ -3619,7 +3652,7 @@ impl Proxy {
                     }
                 }
             }
-            if method == "POST" && path.starts_with("/v1/chat/completions") {
+            if method == "POST" && endpoint_path(dispatch_path, "/v1/chat/completions") {
                 match Self::parse_request(&body) {
                     Ok(req) if req.stream => {
                         // SSE is a long-lived stream; always close the connection afterwards.
@@ -3669,59 +3702,56 @@ impl Proxy {
                     }
                     Err(e) => wr_err!(e),
                 }
-            } else if method == "POST" && path.starts_with("/v1/responses") {
+            } else if method == "POST" && endpoint_path(dispatch_path, "/v1/responses") {
                 // OpenAI Responses API shim (IMP-38): translate input→messages,
                 // route through the same pipeline, return object:"response".
                 wr_result!(self.handle_responses(&body));
-            } else if method == "POST" && path.starts_with("/v1/messages") {
+            } else if method == "POST" && endpoint_path(dispatch_path, "/v1/messages") {
                 // Anthropic Messages API shim (IMP-72): translate the Anthropic
                 // surface (system / content parts / tools) into the internal
                 // chat shape, route through the same pipeline, and return a
                 // type:"message" reply so Anthropic SDK clients work unchanged.
                 wr_result!(self.handle_messages(&body));
-            } else if method == "POST" && path.starts_with("/v1/completions") {
+            } else if method == "POST" && endpoint_path(dispatch_path, "/v1/completions") {
                 // Legacy text-completion API shim — maps prompt→chat message,
                 // routes through the same pipeline, returns object:"text_completion".
                 wr_result!(self.handle_legacy_completion(&body));
-            } else if method == "POST" && path.starts_with("/v1/embeddings") {
+            } else if method == "POST" && endpoint_path(dispatch_path, "/v1/embeddings") {
                 wr_result!(self.handle_embeddings(&body));
-            } else if method == "POST" && path.starts_with("/v1/moderations") {
+            } else if method == "POST" && endpoint_path(dispatch_path, "/v1/moderations") {
                 // Stub: always marks content as safe. Pasture does not run real
                 // moderation; the stub prevents SDK clients that call this endpoint
                 // unconditionally from receiving a 404.
                 wr_result!(Self::handle_moderations(&body));
-            } else if method == "POST" && path.starts_with("/v1/route") {
+            } else if method == "POST" && endpoint_path(dispatch_path, "/v1/route") {
                 // Routing preview / dry-run (ADR-198): return the route decision
                 // for this body without calling any backend — no cost, no cloud.
                 wr_result!(self.handle_route_preview(&body));
-            } else if method == "GET" && path.starts_with("/v1/history") {
+            } else if method == "GET" && endpoint_path(dispatch_path, "/v1/history") {
                 // Per-day cost-log rollups for trend display (IMP-48).
                 wr_result!(self.handle_history());
-            } else if method == "GET" && path.starts_with("/v1/stats") {
+            } else if method == "GET" && endpoint_path(dispatch_path, "/v1/stats") {
                 wr_result!(self.handle_stats());
-            } else if method == "GET" && path.starts_with("/metrics") {
+            } else if method == "GET" && endpoint_path(dispatch_path, "/metrics") {
                 // Prometheus text-format scrape endpoint (IMP-metrics-prom).
                 match self.handle_metrics() {
                     Ok(resp) => wrp!(&resp, &te(), keep_alive),
                     Err(e) => wr_err!(e),
                 }
             } else if method == "GET"
-                && (path.starts_with("/v1/models") || path.starts_with("/v1/engines"))
+                && (endpoint_prefix(dispatch_path, "/v1/models")
+                    || endpoint_prefix(dispatch_path, "/v1/engines"))
             {
                 // `/v1/models` lists; `/v1/models/{id}` retrieves a single model.
                 // `/v1/engines[/{id}]` is the deprecated OpenAI v1 path — alias to /v1/models.
-                let strip_prefix = if path.starts_with("/v1/engines") {
+                let strip_prefix = if endpoint_prefix(dispatch_path, "/v1/engines") {
                     "/v1/engines"
                 } else {
                     "/v1/models"
                 };
-                let rest = &path[strip_prefix.len()..];
+                let rest = &dispatch_path[strip_prefix.len()..];
                 if let Some(after) = rest.strip_prefix('/') {
-                    let id = after
-                        .split('?')
-                        .next()
-                        .unwrap_or(after)
-                        .trim_end_matches('/');
+                    let id = after.trim_end_matches('/');
                     match build_model_response(&self.models, id) {
                         Some(b) => wr!(200, &b, &te(), keep_alive),
                         None => {
@@ -3740,7 +3770,7 @@ impl Proxy {
                 } else {
                     wr!(200, &build_models_response(&self.models), &te(), keep_alive);
                 }
-            } else if method == "GET" && path.starts_with("/health") {
+            } else if method == "GET" && endpoint_path(dispatch_path, "/health") {
                 // HEAD reaches here as GET and is answered body-less by wr! (ADR-280).
                 // Include the version so health-check scripts can detect mismatched deploys.
                 const HEALTH_BODY: &str = concat!(
@@ -3759,7 +3789,8 @@ impl Proxy {
                 // still passes the normal auth gate unchanged.
                 wrhtml!(crate::dashboard::DASHBOARD_HTML, &te(), keep_alive);
             } else if method == "POST"
-                && (path.starts_with("/v1/audio") || path.starts_with("/v1/images"))
+                && (endpoint_prefix(dispatch_path, "/v1/audio")
+                    || endpoint_prefix(dispatch_path, "/v1/images"))
             {
                 // Audio and image generation are not implemented in Pasture.
                 // Return 501 (not 404) so clients know the path is recognised but unsupported.

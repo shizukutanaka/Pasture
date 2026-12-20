@@ -5494,6 +5494,45 @@ fn test_wrong_method_returns_allow_header() {
 }
 
 #[test]
+fn test_endpoint_prefix_lookalikes_are_404() {
+    // SPEC §3.5 promises 404 for an unknown path. Prefix matching must not
+    // turn a typo such as /v1/chat/completions-bogus into a real, costly
+    // completion, nor expose lookalike monitoring/health paths.
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        http_post("/v1/chat/completions-bogus", body),
+    );
+    assert_eq!(status, 404);
+
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /v1/stats-bogus HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 404);
+
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /healthextra HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn test_endpoint_query_and_trailing_slash_still_route() {
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /health?probe=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = roundtrip(
+        proxy_with(true, false, 100, "unused"),
+        "GET /health/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    );
+    assert_eq!(status, 200);
+}
+
+#[test]
 fn test_invalid_utf8_body_is_400_not_silently_rewritten() {
     // JSON text is Unicode. Replacing an invalid byte with U+FFFD changes the
     // prompt before routing/backend dispatch, so the wire layer must reject it.
