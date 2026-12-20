@@ -7,6 +7,7 @@
 use crate::routing::Decision;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// A single routing decision log entry (PII-safe).
@@ -48,6 +49,10 @@ impl DecisionEntry {
 pub struct DecisionLogger {
     /// Optional file handle (if logging is enabled).
     file: Option<Mutex<std::fs::File>>,
+    /// Number of entries dropped because writing the log failed.
+    write_failures: AtomicU64,
+    /// Whether the first write failure has already been reported to stderr.
+    write_failure_notified: AtomicBool,
 }
 
 impl DecisionLogger {
@@ -59,7 +64,11 @@ impl DecisionLogger {
         } else {
             None
         };
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            write_failures: AtomicU64::new(0),
+            write_failure_notified: AtomicBool::new(false),
+        })
     }
 
     /// Log a routing decision if logging is enabled.
@@ -75,9 +84,14 @@ impl DecisionLogger {
                 reason: decision.reason.clone(),
             };
 
-            if let Ok(mut file) = file_mutex.lock() {
-                let json = entry.to_json();
-                let _ = writeln!(file, "{}", json);
+            match file_mutex.lock() {
+                Ok(mut file) => {
+                    let json = entry.to_json();
+                    if let Err(e) = writeln!(file, "{}", json) {
+                        self.note_write_failure(&e);
+                    }
+                }
+                Err(e) => self.note_write_failure(&e),
             }
         }
     }
@@ -85,6 +99,19 @@ impl DecisionLogger {
     /// Check if logging is enabled.
     pub fn is_enabled(&self) -> bool {
         self.file.is_some()
+    }
+
+    /// Number of log entries dropped because the write failed.
+    pub fn write_failures(&self) -> u64 {
+        self.write_failures.load(Ordering::Relaxed)
+    }
+
+    /// Count a dropped entry and report the first failure without flooding stderr.
+    fn note_write_failure(&self, error: &dyn std::fmt::Display) {
+        self.write_failures.fetch_add(1, Ordering::Relaxed);
+        if !self.write_failure_notified.swap(true, Ordering::Relaxed) {
+            eprintln!("pasture: decision log write failed: {error}");
+        }
     }
 }
 
@@ -171,6 +198,14 @@ fn format_json_array(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing::Route;
+
+    fn decision() -> Decision {
+        Decision {
+            route: Route::Local,
+            reason: "hard signal(s): code".to_string(),
+        }
+    }
 
     #[test]
     fn test_decision_entry_to_json() {
@@ -225,5 +260,35 @@ mod tests {
         let id1 = format_request_id("same input");
         let id2 = format_request_id("same input");
         assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn test_log_decision_writes_entry_without_failures() {
+        let path = std::env::temp_dir().join(format!(
+            "pasture-decision-log-test-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let logger = DecisionLogger::new(Some(path.to_str().unwrap())).unwrap();
+
+        logger.log_decision(&decision(), 42, 100);
+
+        assert_eq!(logger.write_failures(), 0);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"final_route\":\"local\""));
+        assert!(contents.contains("\"token_count\":42"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_log_decision_counts_dev_full_write_failures() {
+        let logger = DecisionLogger::new(Some("/dev/full")).unwrap();
+
+        for _ in 0..3 {
+            logger.log_decision(&decision(), 42, 100);
+        }
+
+        assert_eq!(logger.write_failures(), 3);
     }
 }
