@@ -193,6 +193,30 @@ fn json_string_array(items: &[String]) -> String {
     format!("[{}]", parts.join(","))
 }
 
+/// Resolve backend-reported token counts against Pasture's deterministic
+/// estimate. `None` means the backend omitted the field; zero is preserved
+/// because it is a real reported measurement. The completion fallback uses the
+/// tool-call payload when there is no text content, since those arguments are
+/// generated output tokens too.
+pub(crate) fn usage_or_estimate(
+    req: &CompletionRequest,
+    content: &str,
+    tool_calls: Option<&str>,
+    reported_prompt: Option<u64>,
+    reported_completion: Option<u64>,
+) -> (u64, u64) {
+    let output_text = if content.is_empty() {
+        tool_calls.unwrap_or(content)
+    } else {
+        content
+    };
+    (
+        reported_prompt
+            .unwrap_or_else(|| crate::routing::estimate_tokens(&req.estimation_text()) as u64),
+        reported_completion.unwrap_or_else(|| crate::routing::estimate_tokens(output_text) as u64),
+    )
+}
+
 impl CompletionRequest {
     /// The concatenated user-visible text, used for routing decisions.
     pub fn routing_text(&self) -> String {
@@ -797,8 +821,15 @@ impl Backend for OpenAiCompatBackend {
         shaped.model = self.model.clone();
         let body = Provider::OpenAI.build_body(&shaped);
         let resp_body = http_post(&self.host, self.port, &self.path, &body, self.timeout)?;
-        let (content, tool_calls, prompt_tokens, completion_tokens) =
-            Provider::OpenAI.parse_response(&resp_body)?;
+        let (content, tool_calls, reported_prompt, reported_completion) =
+            Provider::OpenAI.parse_response_usage(&resp_body)?;
+        let (prompt_tokens, completion_tokens) = usage_or_estimate(
+            req,
+            &content,
+            tool_calls.as_deref(),
+            reported_prompt,
+            reported_completion,
+        );
         Ok(CompletionResponse {
             content,
             model: self.model.clone(),
@@ -816,8 +847,15 @@ impl Backend for OpenAiCompatBackend {
         shaped.model = self.model.clone();
         let body = Provider::OpenAI.build_body_logprobs(&shaped);
         let resp_body = http_post(&self.host, self.port, &self.path, &body, self.timeout)?;
-        let (content, tool_calls, prompt_tokens, completion_tokens) =
-            Provider::OpenAI.parse_response(&resp_body)?;
+        let (content, tool_calls, reported_prompt, reported_completion) =
+            Provider::OpenAI.parse_response_usage(&resp_body)?;
+        let (prompt_tokens, completion_tokens) = usage_or_estimate(
+            req,
+            &content,
+            tool_calls.as_deref(),
+            reported_prompt,
+            reported_completion,
+        );
         let confidence = crate::cloud::mean_logprob_from_openai(&resp_body);
         Ok((
             CompletionResponse {
@@ -1743,6 +1781,43 @@ mod tests {
         assert_eq!(chunks, vec!["partial".to_string()]);
         assert_eq!(resp.content, "partial");
         assert_eq!((resp.prompt_tokens, resp.completion_tokens), (5, 2));
+    }
+
+    #[test]
+    fn test_usage_or_estimate_preserves_reported_zero() {
+        // The fallback is only for omitted usage. A backend that explicitly
+        // reports zero has made a measurement; replacing it with an estimate
+        // would be the same silent-substitution defect in reverse.
+        let (p, c) = usage_or_estimate(&req(), "answer", None, Some(0), Some(0));
+        assert_eq!((p, c), (0, 0));
+    }
+
+    #[test]
+    fn test_openai_compat_missing_usage_falls_back_to_estimates() {
+        // OpenAI-compatible local servers are not uniform about sending a
+        // `usage` object. Treating its absence as zero silently erased the
+        // request from stats and local-savings accounting; Ollama has fallen
+        // back to the deterministic estimate since ADR-255, and this path must
+        // meet the same contract.
+        let payload = r#"{"choices":[{"message":{"role":"assistant","content":"usage missing"}}]}"#;
+        let port = spawn_raw_response(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ));
+        let backend = OpenAiCompatBackend::new(
+            "127.0.0.1",
+            port,
+            "/v1/chat/completions",
+            "m",
+            std::time::Duration::from_secs(2),
+        );
+        let resp = backend.complete(&req()).unwrap();
+        assert_eq!(resp.content, "usage missing");
+        assert!(resp.prompt_tokens > 0, "prompt tokens must not be zero");
+        assert!(
+            resp.completion_tokens > 0,
+            "completion tokens must not be zero"
+        );
     }
 
     #[test]
