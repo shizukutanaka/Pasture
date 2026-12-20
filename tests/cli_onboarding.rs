@@ -143,6 +143,63 @@ fn a_clean_environment_produces_no_warnings() {
     assert_eq!(stderr(&out), "", "unexpected warnings on a clean run");
 }
 
+/// The documented file key is the lower-case env-var name without `PASTURE_`.
+/// At the binary boundary those spellings must change the effective config —
+/// before ADR-305 they were ignored wholesale because the parser accepted only
+/// internal struct-field spellings (`cache_size`, `cost_log_path`, ...).
+#[test]
+fn documented_config_file_keys_reach_the_effective_config() {
+    let home = scratch_home("config-canonical");
+    let path = home.join("config");
+    std::fs::write(
+        &path,
+        "cache = 17\ncost_log = canonical-cost.jsonl\ncascade_logprob = -2.5\nsemantic_cache = 9\nsemantic_threshold = 0.5\n",
+    )
+    .expect("write config");
+    let path = path.to_string_lossy().into_owned();
+    let out = run(
+        "config-canonical",
+        &["config"],
+        &[("PASTURE_CONFIG", path.as_str())],
+    );
+    let text = stdout(&out);
+    assert!(text.contains("cache_size:        17"), "{text}");
+    assert!(
+        text.contains("cost_log:          canonical-cost.jsonl"),
+        "{text}"
+    );
+    assert!(text.contains("cascade_logprob:   -2.5"), "{text}");
+    assert!(
+        text.contains("semantic_cache:    9 (threshold 0.5)"),
+        "{text}"
+    );
+}
+
+/// Env vars win over the file (SPEC §8). A boolean env var explicitly set to
+/// false is a real value, not an absent one: it must be able to switch off a
+/// true value loaded from the file.
+#[test]
+fn false_boolean_env_overrides_true_config_file_value() {
+    let home = scratch_home("config-bool-precedence");
+    let path = home.join("config");
+    std::fs::write(&path, "local_only = true\n").expect("write config");
+    let path = path.to_string_lossy().into_owned();
+    let prompt = "prove the halting theorem carefully step by step";
+    let out = run(
+        "config-bool-precedence",
+        &["route", prompt, "--json"],
+        &[
+            ("PASTURE_CONFIG", path.as_str()),
+            ("PASTURE_LOCAL_ONLY", "0"),
+        ],
+    );
+    let text = stdout(&out);
+    assert!(
+        !text.contains("local-only mode"),
+        "PASTURE_LOCAL_ONLY=0 must override local_only=true in the file: {text}"
+    );
+}
+
 /// ADR-261 (A7): the hardware tier must actually reach routing. This is the
 /// product's only real differentiator and it was inverted off Linux; pin both
 /// sides of the RAM boundary end-to-end through the binary.
